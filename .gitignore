@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+server/data.json
+
+server/finora.sqlite
+server/finora.sqlite-shm
+server/finora.sqlite-wal

@@ -1,0 +1,36 @@
+{
+  "name": "finora-gastos",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "dev": "vite --bypass-lock",
+    "server": "node server/index.js",
+    "build": "vite build",
+    "start": "node server/index.js",
+    "setup:push": "node server/setup-push.js",
+    "migrate:legacy": "node server/migrate-legacy.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.120.0",
+    "@vitejs/plugin-react": "latest",
+    "cors": "latest",
+    "dotenv": "latest",
+    "express": "latest",
+    "express-rate-limit": "^8.7.5",
+    "fflate": "^0.8.3",
+    "framer-motion": "latest",
+    "helmet": "latest",
+    "lucide-react": "latest",
+    "react": "latest",
+    "react-dom": "latest",
+    "react-pluggy-connect": "latest",
+    "recharts": "latest",
+    "redis": "^6.4.0",
+    "vite": "latest",
+    "web-push": "latest"
+  }
+}
