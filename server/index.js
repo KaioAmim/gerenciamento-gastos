@@ -216,6 +216,13 @@ app.post('/api/goals', wrap(async (req, res) => {
   const data = await readStore(); const goal = { id: randomUUID(), name: String(name).trim().slice(0, 80), target: Number(target), saved: 0 };
   data.goals = data.goals || []; data.goals.push(goal); await writeStore(data); res.status(201).json(goal);
 }));
+app.patch('/api/goals/:id', wrap(async (req, res) => {
+  const { name, target } = req.body || {};
+  if (!String(name || '').trim() || !Number.isFinite(Number(target)) || Number(target) <= 0) return res.status(400).json({ error: 'Informe o nome e um valor de meta positivo.' });
+  const data = await readStore(), goal = (data.goals || []).find(item => item.id === req.params.id);
+  if (!goal) return res.status(404).json({ error: 'Meta não encontrada.' });
+  goal.name = String(name).trim().slice(0, 80); goal.target = Number(target); await writeStore(data); res.json(goal);
+}));
 app.post('/api/goals/:id/deposits', wrap(async (req, res) => {
   const amount = Number(req.body?.amount); if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'Informe um aporte positivo.' });
   const data = await readStore(); const goal = (data.goals || []).find(item => item.id === req.params.id);
@@ -245,6 +252,15 @@ app.post('/api/bills/rules', wrap(async (req, res) => {
   if (!String(description || '').trim() || !Number.isFinite(Number(amount)) || Number(amount) <= 0 || !Number.isInteger(day) || day < 1 || day > 31 || !['once','monthly','installment'].includes(frequency) || !year || month < 1 || month > 12 || date < 1 || date > 31 || (frequency === 'installment' && (!Number.isInteger(installmentsTotal) || installmentsTotal < 2 || installmentsTotal > 48))) return res.status(400).json({ error: 'Confira descrição, valor, vencimento e recorrência.' });
   const data = await readStore(); const rule = { id: randomUUID(), description: String(description).trim().slice(0, 100), amount: Number(amount), category: String(category || 'Outros').slice(0, 40), day, startDate: `${String(year).padStart(4,'0')}-${String(month).padStart(2,'0')}-${String(date).padStart(2,'0')}`, frequency, installmentsTotal: frequency === 'installment' ? installmentsTotal : null, active: true };
   data.billRules.push(rule); await writeStore(data); res.status(201).json(rule);
+}));
+app.patch('/api/bills/rules/:id', wrap(async (req, res) => {
+  const { description, amount, category, day, startDate, frequency, installmentsTotal } = req.body || {};
+  const [year, month, date] = String(startDate || '').split('-').map(Number);
+  if (!String(description || '').trim() || !Number.isFinite(Number(amount)) || Number(amount) <= 0 || !Number.isInteger(day) || day < 1 || day > 31 || !['once','monthly','installment'].includes(frequency) || !year || month < 1 || month > 12 || date < 1 || date > 31 || (frequency === 'installment' && (!Number.isInteger(installmentsTotal) || installmentsTotal < 2 || installmentsTotal > 48))) return res.status(400).json({ error: 'Confira descrição, valor, vencimento e recorrência.' });
+  const data = await readStore(), rule = data.billRules.find(entry => entry.id === req.params.id);
+  if (!rule) return res.status(404).json({ error: 'Regra de conta não encontrada.' });
+  Object.assign(rule, { description: String(description).trim().slice(0, 100), amount: Number(amount), category: String(category || 'Outros').slice(0, 40), day, startDate: `${String(year).padStart(4,'0')}-${String(month).padStart(2,'0')}-${String(date).padStart(2,'0')}`, frequency, installmentsTotal: frequency === 'installment' ? installmentsTotal : null });
+  await writeStore(data); res.json(rule);
 }));
 app.delete('/api/bills/rules/:id', wrap(async (req, res) => {
   const data = await readStore(), id = req.params.id, rule = data.billRules.find(entry => entry.id === id);
