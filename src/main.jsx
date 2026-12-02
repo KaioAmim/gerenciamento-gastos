@@ -5,9 +5,9 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { createClient } from '@supabase/supabase-js';
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Activity, ArrowDownLeft, ArrowLeft, ArrowRight, ArrowUpRight, Bell, CalendarDays, CalendarRange, CarFront, Check, ChevronDown, CircleAlert, CircleHelp, Clapperboard, CreditCard, Download, Ellipsis, Eye, EyeOff, FileChartColumnIncreasing, Filter, Goal, Gauge, GraduationCap, HeartPulse, House, Landmark, LayoutDashboard, Link2, LoaderCircle, LogOut, Menu, Moon, Pencil, Plus, ReceiptText, Repeat2, Search, Settings2, ShieldCheck, ShoppingBag, Sparkles, Sun, TrendingUp, Utensils, Wallet, X } from 'lucide-react';
-import appLogo from '../icon-192.png';
 import './styles.css';
 
+const appLogo = '/icon-192.png';
 const PluggyConnect = React.lazy(() => import('react-pluggy-connect').then(module => ({ default: module.PluggyConnect })));
 const API = '/api';
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || '';
