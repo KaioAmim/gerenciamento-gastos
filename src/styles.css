@@ -43,3 +43,4 @@ html[data-theme="dark"] .budget-summary>div{background:#191c26;border-color:#2a2
 .goal-card-actions{display:flex;align-items:center;gap:4px;flex:0 0 auto}.goal-card-actions .goal-remove:hover{background:#efefff;color:#7066df}.rule-row>strong{margin-left:auto}
 
 .home-goal-carousel .home-goal-card{width:min(100%,390px);flex-direction:column;align-items:center;gap:10px;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;text-align:center}.home-goal-carousel .home-goal-info{justify-items:center;gap:4px;text-align:center}.home-goal-carousel .home-goal-info b{font-size:13px}.home-goal-carousel .home-goal-info span{font-size:12px}.home-goal-carousel .home-goal-info small{font-size:10px}.home-goal-viewport,.home-goal-carousel{background:transparent}.home-goal-carousel .goal-donut{flex:0 0 auto}
+html[data-theme="dark"] .home-goal-carousel .home-goal-card{background:transparent;border-color:transparent}
