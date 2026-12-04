@@ -382,7 +382,7 @@ app.get('/api/open-finance/items', wrap(async (_req, res) => {
 app.post('/api/open-finance/sync', wrap(async (_req, res) => {
   const store = await readStore(); let added = 0, updated = 0, refreshRequested = false; const syncedAccounts = [], syncedInvestments = [], syncedLoans = [], unavailableLoanItems = [];
   if (_req.body?.requestInstitutionSync !== false) {
-    const now = Date.now(), minimumInterval = 30 * 60 * 1000;
+    const now = Date.now(), minimumInterval = 60 * 60 * 1000;
     for (const item of store.items) {
       const lastRequestedAt = Date.parse(item.lastSyncRequestedAt || '');
       if (Number.isFinite(lastRequestedAt) && now - lastRequestedAt < minimumInterval) continue;
