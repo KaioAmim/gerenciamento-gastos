@@ -157,8 +157,15 @@ async function sendDueReminders() {
 }
 
 app.get('/api/health', (_req, res) => res.json({ ok: true, supabaseConfigured, openFinanceConfigured: Boolean(process.env.PLUGGY_CLIENT_ID && process.env.PLUGGY_CLIENT_SECRET) }));
+app.get('/api/cron/reminders', async (req, res) => {
+  const secret = process.env.CRON_SECRET;
+  if (!secret) return res.status(503).json({ error: 'CRON_SECRET não está configurado.' });
+  if (req.headers.authorization !== `Bearer ${secret}`) return res.status(401).json({ error: 'Não autorizado.' });
+  try { await sendDueReminders(); return res.json({ ok: true }); }
+  catch (error) { return res.status(500).json({ error: error.message || 'Não foi possível verificar os lembretes.' }); }
+});
 app.use('/api', async (req, res, next) => {
-  if (req.path === '/health') return next();
+  if (req.path === '/health' || req.path === '/cron/reminders') return next();
   if (!supabaseConfigured) return res.status(503).json({ error: 'Configure VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY no arquivo .env.' });
   const token = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i)?.[1];
   if (!token || token.length > 8192) return res.status(401).json({ error: 'Entre na sua conta para acessar seus dados.' });
