@@ -35,7 +35,8 @@ if (process.env.REDIS_URL) {
 }
 app.use(helmet({ contentSecurityPolicy: false }));
 const localOrigins = ['http://127.0.0.1:5173', 'http://localhost:5173', 'http://127.0.0.1:3001', 'http://localhost:3001'];
-app.use(cors({ origin(origin, callback) { let trustedDevOrigin = false; if (origin) { try { const url = new URL(origin), host = url.hostname; const octets = host.split('.').map(Number); const privateLan = octets.length === 4 && octets.every(part => Number.isInteger(part) && part >= 0 && part <= 255) && (octets[0] === 10 || (octets[0] === 192 && octets[1] === 168) || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) || (octets[0] === 169 && octets[1] === 254)); trustedDevOrigin = url.protocol === 'http:' && (['localhost','127.0.0.1'].includes(host) || privateLan) && (!url.port || /^\d+$/.test(url.port)); } catch {} } if (!origin || localOrigins.includes(origin) || trustedDevOrigin || origin === process.env.APP_ORIGIN) return callback(null, true); callback(new Error('Origem não autorizada pela API.')); } }));
+const vercelOrigins = [process.env.VERCEL_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL].filter(Boolean).map(value => `https://${value}`);
+app.use(cors({ origin(origin, callback) { let trustedDevOrigin = false; if (origin) { try { const url = new URL(origin), host = url.hostname; const octets = host.split('.').map(Number); const privateLan = octets.length === 4 && octets.every(part => Number.isInteger(part) && part >= 0 && part <= 255) && (octets[0] === 10 || (octets[0] === 192 && octets[1] === 168) || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) || (octets[0] === 169 && octets[1] === 254)); trustedDevOrigin = url.protocol === 'http:' && (['localhost','127.0.0.1'].includes(host) || privateLan) && (!url.port || /^\d+$/.test(url.port)); } catch {} } if (!origin || localOrigins.includes(origin) || trustedDevOrigin || vercelOrigins.includes(origin) || origin === process.env.APP_ORIGIN) return callback(null, true); callback(new Error('Origem não autorizada pela API.')); } }));
 const limitResponse = { error: 'Muitas solicitações em pouco tempo. Aguarde um pouco e tente novamente.' };
 const apiLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: 'draft-8', legacyHeaders: false, message: limitResponse, skip: req => req.path === '/health' });
 const expensiveLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 20, standardHeaders: 'draft-8', legacyHeaders: false, message: { error: 'Limite de sincronizações atingido. Aguarde 10 minutos para tentar novamente.' } });
@@ -430,9 +431,17 @@ app.delete('/api/open-finance/items/:id', wrap(async (req, res) => {
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Rota da API não encontrada.' }));
 app.use((error, req, res, next) => { if (req.path.startsWith('/api')) return res.status(error.status || 500).json({ error: error.message || 'Erro interno da API.' }); next(error); });
-app.use(express.static(path.join(here, '../dist')));
-app.use((_req, res) => res.sendFile(path.join(here, '../dist/index.html'), error => { if (error) res.status(404).send('Execute npm run build antes de abrir a versão de produção.'); }));
-app.listen(port, host, () => {
-  console.log(`Finora disponível em http://${host}:${port}`);
-  if (pushConfigured) { sendDueReminders(); setInterval(sendDueReminders, 60_000).unref(); }
-});
+
+export { sendDueReminders };
+export default app;
+
+if (process.env.VERCEL) {
+  // Vercel serves the Vite build separately and invokes this Express app as a Function.
+} else {
+  app.use(express.static(path.join(here, '../dist')));
+  app.use((_req, res) => res.sendFile(path.join(here, '../dist/index.html'), error => { if (error) res.status(404).send('Execute npm run build antes de abrir a versão de produção.'); }));
+  app.listen(port, host, () => {
+    console.log(`Finora disponível em http://${host}:${port}`);
+    if (pushConfigured) { sendDueReminders(); setInterval(sendDueReminders, 60_000).unref(); }
+  });
+}
