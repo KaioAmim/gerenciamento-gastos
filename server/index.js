@@ -21,18 +21,7 @@ const supabaseAnonKey = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABA
 const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const supabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
 const supabaseAdmin = supabaseConfigured && supabaseServiceKey ? createClient(supabaseUrl, supabaseServiceKey, { auth: { autoRefreshToken: false, persistSession: false } }) : null;
-const CACHE_TTL_SECONDS = 30;
-const localStoreCache = new Map();
 const authSessionCache = new Map();
-let redisClient = null;
-if (process.env.REDIS_URL) {
-  try {
-    const { createClient: createRedisClient } = await import('redis');
-    redisClient = createRedisClient({ url: process.env.REDIS_URL });
-    redisClient.on('error', error => console.warn('Redis indisponível; usando cache local.', error.message));
-    redisClient.connect().catch(error => console.warn('Não foi possível conectar ao Redis; usando cache local.', error.message));
-  } catch (error) { console.warn('Cliente Redis não instalado; usando cache local.', error.message); }
-}
 app.use(helmet({ contentSecurityPolicy: false }));
 const localOrigins = ['http://127.0.0.1:5173', 'http://localhost:5173', 'http://127.0.0.1:3001', 'http://localhost:3001'];
 const vercelOrigins = [process.env.VERCEL_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL].filter(Boolean).map(value => `https://${value}`);
@@ -56,26 +45,15 @@ function normalizeStore(data = {}) {
 async function readStore() {
   const context = requestContext.getStore();
   if (!context?.userId || !context.supabase) throw new Error('Sessão Supabase ausente.');
-  const cacheKey = `finora:user-data:${context.userId}`, local = localStoreCache.get(cacheKey);
-  if (local && local.expiresAt > Date.now()) return normalizeStore(JSON.parse(local.value));
-  if (redisClient?.isReady) {
-    try { const cached = await redisClient.get(cacheKey); if (cached) { localStoreCache.set(cacheKey, { value: cached, expiresAt: Date.now() + CACHE_TTL_SECONDS * 1000 }); return normalizeStore(JSON.parse(cached)); } } catch (error) { console.warn('Falha ao ler cache Redis:', error.message); }
-  }
   const { data, error } = await context.supabase.from('finora_user_data').select('data').eq('user_id', context.userId).maybeSingle();
   if (error) { const failure = new Error(error.message); failure.status = 503; throw failure; }
-  const store = normalizeStore(data?.data || {}), serialized = JSON.stringify(store);
-  localStoreCache.set(cacheKey, { value: serialized, expiresAt: Date.now() + CACHE_TTL_SECONDS * 1000 });
-  if (redisClient?.isReady) redisClient.set(cacheKey, serialized, { EX: CACHE_TTL_SECONDS }).catch(error => console.warn('Falha ao atualizar cache Redis:', error.message));
-  return store;
+  return normalizeStore(data?.data || {});
 }
 async function writeStore(data) {
   const context = requestContext.getStore();
   if (!context?.userId || !context.supabase) throw new Error('Sessão Supabase ausente.');
   const { error } = await context.supabase.from('finora_user_data').upsert({ user_id: context.userId, data, updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
   if (error) { const failure = new Error(error.message); failure.status = 503; throw failure; }
-  const cacheKey = `finora:user-data:${context.userId}`, serialized = JSON.stringify(normalizeStore(data));
-  localStoreCache.set(cacheKey, { value: serialized, expiresAt: Date.now() + CACHE_TTL_SECONDS * 1000 });
-  if (redisClient?.isReady) redisClient.set(cacheKey, serialized, { EX: CACHE_TTL_SECONDS }).catch(error => console.warn('Falha ao gravar cache Redis:', error.message));
 }
 let apiKeyCache = { value: '', expires: 0 };
 async function pluggy(pathname, options = {}) {
@@ -412,7 +390,14 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
     else if (![400, 403, 404].includes(investmentsResult.reason.status)) throw investmentsResult.reason;
     if (loansResult.status === 'fulfilled') syncedLoans.push(...loansResult.value.map(loan => ({ id: loan.id, itemId: item.id, name: loan.productName || loan.kind || 'Crédito contratado', kind: loan.kind || 'LOAN', balance: loan.payments?.contractOutstandingBalance == null ? null : Number(loan.payments.contractOutstandingBalance), contractAmount: Number(loan.contractAmount) || 0, currencyCode: loan.currencyCode || 'BRL', remainingInstallments: Number(loan.installments?.contractRemainingNumber) || 0, updatedAt: loan.date || null })));
     else if ([400, 403, 404].includes(loansResult.reason.status)) unavailableLoanItems.push(item.id); else throw loansResult.reason;
-    for (const account of accounts) syncedAccounts.push({ id: account.id, itemId: item.id, connector: accountInstitution(account, item.connector || 'Instituição conectada'), provider: item.connector || null, name: account.name || account.marketingName || 'Conta', type: account.type, subtype: account.subtype, number: String(account.number || '').slice(-4), balance: account.balance == null || !Number.isFinite(Number(account.balance)) ? null : Number(account.balance), currencyCode: account.currencyCode || 'BRL', creditData: account.creditData ? { brand: account.creditData.brand, availableCreditLimit: account.creditData.availableCreditLimit, creditLimit: account.creditData.creditLimit, balanceDueDate: account.creditData.balanceDueDate, minimumPayment: account.creditData.minimumPayment, status: account.creditData.status } : null, bankData: account.bankData ? { closingBalance: account.bankData.closingBalance, automaticallyInvestedBalance: account.bankData.automaticallyInvestedBalance, overdraftUsedLimit: account.bankData.overdraftUsedLimit } : null });
+    const realtimeBalances = await Promise.all(accounts.map(async account => {
+      try { return await pluggy(`/accounts/${encodeURIComponent(account.id)}/balance`); } catch { return null; }
+    }));
+    accounts.forEach((account, index) => {
+      const liveBalance = realtimeBalances[index]?.balance;
+      const balance = liveBalance != null && Number.isFinite(Number(liveBalance)) ? Number(liveBalance) : account.balance == null || !Number.isFinite(Number(account.balance)) ? null : Number(account.balance);
+      syncedAccounts.push({ id: account.id, itemId: item.id, connector: accountInstitution(account, item.connector || 'Instituição conectada'), provider: item.connector || null, name: account.name || account.marketingName || 'Conta', type: account.type, subtype: account.subtype, number: String(account.number || '').slice(-4), balance, currencyCode: realtimeBalances[index]?.currencyCode || account.currencyCode || 'BRL', creditData: account.creditData ? { brand: account.creditData.brand, availableCreditLimit: account.creditData.availableCreditLimit, creditLimit: account.creditData.creditLimit, balanceDueDate: account.creditData.balanceDueDate, minimumPayment: account.creditData.minimumPayment, status: account.creditData.status } : null, bankData: account.bankData ? { closingBalance: realtimeBalances[index]?.closingBalance ?? account.bankData.closingBalance, automaticallyInvestedBalance: realtimeBalances[index]?.automaticallyInvestedBalance ?? account.bankData.automaticallyInvestedBalance, overdraftUsedLimit: account.bankData.overdraftUsedLimit } : null });
+    });
     const transactionPages = await Promise.all(accounts.map(async account => {
       const rows = []; let cursor = '';
       for (let page = 0; page < 20; page++) {
@@ -425,10 +410,12 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
     }));
     for (const rows of transactionPages) for (const row of rows) {
       const id = `of-${row.id}`;
-      const amount = Math.abs(Number(row.amount || 0));
+      const rawAmount = Number(row.amount || 0), amount = Math.abs(rawAmount);
       if (!amount || !row.date) continue;
-      const description = String(row.description || row.merchant?.name || 'Transação bancária').slice(0, 100), type = Number(row.amount) < 0 ? 'expense' : 'income';
-      const transaction = { id, description, amount, date: String(row.date).slice(0, 10), category: type === 'expense' ? categoryFor(store, description, row.category || 'Outros') : row.category || 'Outros', type, source: 'open-finance', account: row.accountId || null, itemId: item.id };
+      const description = String(row.description || row.merchant?.name || 'Transação bancária').slice(0, 100), direction = String(row.type || '').toUpperCase(), type = direction === 'DEBIT' ? 'expense' : direction === 'CREDIT' ? 'income' : rawAmount < 0 ? 'expense' : 'income';
+      const transactionDate = String(row.date || '');
+      const date = transactionDate.includes('T') ? dateKey(new Date(transactionDate)) : transactionDate.slice(0, 10);
+      const transaction = { id, description, amount, date, category: type === 'expense' ? categoryFor(store, description, row.category || 'Outros') : row.category || 'Outros', type, status: row.status || 'POSTED', source: 'open-finance', account: row.accountId || null, itemId: item.id };
       const existingIndex = transactionIndices.get(id);
       if (existingIndex === undefined) { transactionIndices.set(id, store.transactions.length); store.transactions.push(transaction); added++; }
       else { store.transactions[existingIndex] = { ...store.transactions[existingIndex], ...transaction }; updated++; }
