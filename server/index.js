@@ -380,13 +380,23 @@ app.get('/api/open-finance/items', wrap(async (_req, res) => {
   })); res.json(items);
 }));
 app.post('/api/open-finance/sync', wrap(async (_req, res) => {
-  const store = await readStore(); let added = 0; const syncedAccounts = [], syncedInvestments = [], syncedLoans = [], unavailableLoanItems = [];
+  const store = await readStore(); let added = 0, updated = 0, refreshRequested = false; const syncedAccounts = [], syncedInvestments = [], syncedLoans = [], unavailableLoanItems = [];
+  if (_req.body?.requestInstitutionSync !== false) {
+    const now = Date.now(), minimumInterval = 30 * 60 * 1000;
+    for (const item of store.items) {
+      const lastRequestedAt = Date.parse(item.lastSyncRequestedAt || '');
+      if (Number.isFinite(lastRequestedAt) && now - lastRequestedAt < minimumInterval) continue;
+      await pluggy(`/items/${encodeURIComponent(item.id)}`, { method: 'PATCH', body: JSON.stringify({}) });
+      item.lastSyncRequestedAt = new Date(now).toISOString();
+      refreshRequested = true;
+    }
+  }
   const fetchAll = async pathname => {
     const url = new URL(pathname, 'https://api.pluggy.ai'), results = []; url.searchParams.set('pageSize', '100');
     for (let page = 1; page <= 100; page++) { url.searchParams.set('page', String(page)); const response = await pluggy(`${url.pathname}${url.search}`), rows = Array.isArray(response) ? response : response.results || []; results.push(...rows); if (page >= Number(response.totalPages || 1) || !rows.length) break; }
     return results;
   };
-  const knownTransactionIds = new Set(store.transactions.map(tx => tx.id));
+  const transactionIndices = new Map(store.transactions.map((transaction, index) => [transaction.id, index]));
   for (const item of store.items) {
     const itemPath = `/items/${encodeURIComponent(item.id)}`;
     const [detailsResult, accountsResult, investmentsResult, loansResult] = await Promise.allSettled([
@@ -415,15 +425,17 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
     }));
     for (const rows of transactionPages) for (const row of rows) {
       const id = `of-${row.id}`;
-      if (knownTransactionIds.has(id)) continue;
       const amount = Math.abs(Number(row.amount || 0));
       if (!amount || !row.date) continue;
       const description = String(row.description || row.merchant?.name || 'Transação bancária').slice(0, 100), type = Number(row.amount) < 0 ? 'expense' : 'income';
-      store.transactions.push({ id, description, amount, date: String(row.date).slice(0, 10), category: type === 'expense' ? categoryFor(store, description, row.category || 'Outros') : row.category || 'Outros', type, source: 'open-finance', account: row.accountId || null, itemId: item.id }); added++; knownTransactionIds.add(id);
+      const transaction = { id, description, amount, date: String(row.date).slice(0, 10), category: type === 'expense' ? categoryFor(store, description, row.category || 'Outros') : row.category || 'Outros', type, source: 'open-finance', account: row.accountId || null, itemId: item.id };
+      const existingIndex = transactionIndices.get(id);
+      if (existingIndex === undefined) { transactionIndices.set(id, store.transactions.length); store.transactions.push(transaction); added++; }
+      else { store.transactions[existingIndex] = { ...store.transactions[existingIndex], ...transaction }; updated++; }
     }
   }
   store.financialAccounts = syncedAccounts; store.investments = syncedInvestments; store.loans = syncedLoans; store.assetsUpdatedAt = new Date().toISOString();
-  await writeStore(store); res.json({ added, assetsUpdatedAt: store.assetsUpdatedAt, unavailableLoanItems });
+  await writeStore(store); res.json({ added, updated, refreshRequested, assetsUpdatedAt: store.assetsUpdatedAt, unavailableLoanItems });
 }));
 app.delete('/api/open-finance/items/:id', wrap(async (req, res) => {
   const store = await readStore(); const id = req.params.id;
