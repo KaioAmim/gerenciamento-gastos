@@ -9,6 +9,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createClient } from '@supabase/supabase-js';
 import { rateLimit } from 'express-rate-limit';
 import * as webpush from 'web-push';
+import { CATEGORIES, normalizeCategory } from '../shared/categories.js';
 
 const app = express();
 const port = Number(process.env.PORT || 3001);
@@ -85,9 +86,9 @@ function accountInstitution(account, fallback) {
 function categoryFor(data, description, fallback = 'Outros') {
   const merchant = normalizeMerchant(description);
   const rule = (data.categoryRules || []).find(entry => merchant.includes(normalizeMerchant(entry.merchant)));
-  if (rule) return rule.category;
-  const history = (data.transactions || []).filter(tx => tx.type === 'expense' && normalizeMerchant(tx.description) === merchant && tx.category && tx.category !== 'Outros');
-  return history.length ? history.reduce((best, tx, _i, rows) => rows.filter(row => row.category === tx.category).length > rows.filter(row => row.category === best).length ? tx.category : best, history[0].category) : fallback;
+  if (rule) return normalizeCategory(rule.category);
+  const history = (data.transactions || []).filter(tx => tx.type === 'expense' && normalizeMerchant(tx.description) === merchant && tx.category && normalizeCategory(tx.category) !== 'Outros');
+  return history.length ? normalizeCategory(history.reduce((best, tx, _i, rows) => rows.filter(row => normalizeCategory(row.category) === normalizeCategory(tx.category)).length > rows.filter(row => normalizeCategory(row.category) === normalizeCategory(best)).length ? tx.category : best, history[0].category)) : normalizeCategory(fallback);
 }
 const pushConfigured = Boolean(process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY);
 if (pushConfigured) webpush.setVapidDetails(process.env.VAPID_SUBJECT || 'mailto:admin@example.com', process.env.VAPID_PUBLIC_KEY, process.env.VAPID_PRIVATE_KEY);
@@ -104,7 +105,7 @@ function billInstances(data, month) {
     const dueDay = delta === 0 ? Number(rule.startDate.slice(-2)) : Number(rule.day);
     const day = Math.min(daysInMonth, dueDay || 1), date = `${month}-${String(day).padStart(2, '0')}`;
     const key = `${rule.id}:${month}`;
-    return [{ key, ruleId: rule.id, description: rule.description, amount: rule.amount, category: rule.category, date, paid: Boolean(data.billPayments[key]?.paid), frequency: rule.frequency, installment: rule.frequency === 'installment' ? delta + 1 : null, installmentsTotal: rule.frequency === 'installment' ? rule.installmentsTotal : null }];
+    return [{ key, ruleId: rule.id, description: rule.description, amount: rule.amount, category: normalizeCategory(rule.category), date, paid: Boolean(data.billPayments[key]?.paid), frequency: rule.frequency, installment: rule.frequency === 'installment' ? delta + 1 : null, installmentsTotal: rule.frequency === 'installment' ? rule.installmentsTotal : null }];
   }).sort((a, b) => a.date.localeCompare(b.date));
 }
 const daysBetween = (a, b) => Math.round((Date.parse(`${b}T12:00:00Z`) - Date.parse(`${a}T12:00:00Z`)) / 86400000);
@@ -174,8 +175,8 @@ app.get('/api/bootstrap', wrap(async (_req, res) => {
 app.get('/api/transactions', wrap(async (_req, res) => res.json((await readStore()).transactions)));
 app.get('/api/categories/rules', wrap(async (_req, res) => res.json((await readStore()).categoryRules)));
 app.post('/api/categories/rules', wrap(async (req, res) => {
-  const merchant = String(req.body?.merchant || '').trim(), category = String(req.body?.category || '').trim();
-  if (merchant.length < 2 || merchant.length > 80 || !/^[\p{L}0-9 _-]{1,40}$/u.test(category)) return res.status(400).json({ error: 'Informe um estabelecimento e uma categoria válidos.' });
+  const merchant = String(req.body?.merchant || '').trim(), category = normalizeCategory(req.body?.category);
+  if (merchant.length < 2 || merchant.length > 80 || !CATEGORIES.includes(category) || ['Salário','Freelancer'].includes(category)) return res.status(400).json({ error: 'Informe um estabelecimento e uma categoria válidos.' });
   const data = await readStore(), normalized = normalizeMerchant(merchant);
   const rule = data.categoryRules.find(entry => normalizeMerchant(entry.merchant) === normalized);
   if (rule) rule.category = category; else data.categoryRules.push({ id: randomUUID(), merchant, category });
@@ -236,7 +237,7 @@ app.post('/api/bills/rules', wrap(async (req, res) => {
   const { description, amount, category, day, startDate, frequency, installmentsTotal } = req.body || {};
   const [year, month, date] = String(startDate || '').split('-').map(Number);
   if (!String(description || '').trim() || !Number.isFinite(Number(amount)) || Number(amount) <= 0 || !Number.isInteger(day) || day < 1 || day > 31 || !['once','monthly','installment'].includes(frequency) || !year || month < 1 || month > 12 || date < 1 || date > 31 || (frequency === 'installment' && (!Number.isInteger(installmentsTotal) || installmentsTotal < 2 || installmentsTotal > 48))) return res.status(400).json({ error: 'Confira descrição, valor, vencimento e recorrência.' });
-  const data = await readStore(); const rule = { id: randomUUID(), description: String(description).trim().slice(0, 100), amount: Number(amount), category: String(category || 'Outros').slice(0, 40), day, startDate: `${String(year).padStart(4,'0')}-${String(month).padStart(2,'0')}-${String(date).padStart(2,'0')}`, frequency, installmentsTotal: frequency === 'installment' ? installmentsTotal : null, active: true };
+  const data = await readStore(); const rule = { id: randomUUID(), description: String(description).trim().slice(0, 100), amount: Number(amount), category: normalizeCategory(category || 'Outros'), day, startDate: `${String(year).padStart(4,'0')}-${String(month).padStart(2,'0')}-${String(date).padStart(2,'0')}`, frequency, installmentsTotal: frequency === 'installment' ? installmentsTotal : null, active: true };
   data.billRules.push(rule); await writeStore(data); res.status(201).json(rule);
 }));
 app.patch('/api/bills/rules/:id', wrap(async (req, res) => {
@@ -245,7 +246,7 @@ app.patch('/api/bills/rules/:id', wrap(async (req, res) => {
   if (!String(description || '').trim() || !Number.isFinite(Number(amount)) || Number(amount) <= 0 || !Number.isInteger(day) || day < 1 || day > 31 || !['once','monthly','installment'].includes(frequency) || !year || month < 1 || month > 12 || date < 1 || date > 31 || (frequency === 'installment' && (!Number.isInteger(installmentsTotal) || installmentsTotal < 2 || installmentsTotal > 48))) return res.status(400).json({ error: 'Confira descrição, valor, vencimento e recorrência.' });
   const data = await readStore(), rule = data.billRules.find(entry => entry.id === req.params.id);
   if (!rule) return res.status(404).json({ error: 'Regra de conta não encontrada.' });
-  Object.assign(rule, { description: String(description).trim().slice(0, 100), amount: Number(amount), category: String(category || 'Outros').slice(0, 40), day, startDate: `${String(year).padStart(4,'0')}-${String(month).padStart(2,'0')}-${String(date).padStart(2,'0')}`, frequency, installmentsTotal: frequency === 'installment' ? installmentsTotal : null });
+  Object.assign(rule, { description: String(description).trim().slice(0, 100), amount: Number(amount), category: normalizeCategory(category || 'Outros'), day, startDate: `${String(year).padStart(4,'0')}-${String(month).padStart(2,'0')}-${String(date).padStart(2,'0')}`, frequency, installmentsTotal: frequency === 'installment' ? installmentsTotal : null });
   await writeStore(data); res.json(rule);
 }));
 app.delete('/api/bills/rules/:id', wrap(async (req, res) => {
@@ -293,7 +294,7 @@ app.post('/api/transactions', wrap(async (req, res) => {
   if (!String(description || '').trim() || !Number.isFinite(Number(amount)) || Number(amount) <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(date || '') || !['income', 'expense'].includes(type)) return res.status(400).json({ error: 'Confira descrição, valor, data e tipo.' });
   const data = await readStore();
   const cleanDescription = String(description).trim().slice(0, 100);
-  const tx = { id: randomUUID(), description: cleanDescription, amount: Number(amount), date, category: type === 'expense' ? categoryFor(data, cleanDescription, String(category || 'Outros').slice(0, 40)) : String(category || 'Outros').slice(0, 40), type, source: 'manual' };
+  const tx = { id: randomUUID(), description: cleanDescription, amount: Number(amount), date, category: type === 'expense' ? categoryFor(data, cleanDescription, category) : normalizeCategory(category || 'Salário'), type, source: 'manual' };
   data.transactions.unshift(tx); await writeStore(data); res.status(201).json(tx);
 }));
 app.patch('/api/transactions/:id', wrap(async (req, res) => {
@@ -306,7 +307,7 @@ app.patch('/api/transactions/:id', wrap(async (req, res) => {
   transaction.amount = Number(amount);
   transaction.date = date;
   transaction.type = type;
-  transaction.category = String(category || 'Outros').slice(0, 40);
+  transaction.category = type === 'expense' ? normalizeCategory(category) : normalizeCategory(category || 'Salário');
   await writeStore(data); res.json(transaction);
 }));
 app.post('/api/transactions/import-legacy', wrap(async (req, res) => {
@@ -316,7 +317,7 @@ app.post('/api/transactions/import-legacy', wrap(async (req, res) => {
   const data = await readStore(); const known = new Set(data.transactions.map(tx => tx.id)); let added = 0;
   for (const row of rows) {
     if (!row || typeof row.id !== 'string' || known.has(row.id) || !String(row.description || '').trim() || !Number.isFinite(Number(row.amount)) || Number(row.amount) <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(row.date || '') || !['income','expense'].includes(row.type)) continue;
-    data.transactions.push({ id: row.id, description: String(row.description).trim().slice(0,100), amount: Number(row.amount), date: row.date, category: String(row.category || 'Outros').slice(0,40), type: row.type, source: 'manual', paid: Boolean(row.paid) });
+    data.transactions.push({ id: row.id, description: String(row.description).trim().slice(0,100), amount: Number(row.amount), date: row.date, category: normalizeCategory(row.category || (row.type === 'income' ? 'Salário' : 'Outros')), type: row.type, source: 'manual', paid: Boolean(row.paid) });
     known.add(row.id); added++;
   }
   data.goals = data.goals || []; const knownGoals = new Set(data.goals.map(goal => goal.id));
@@ -327,8 +328,8 @@ app.post('/api/transactions/import-legacy', wrap(async (req, res) => {
   await writeStore(data); res.json({ added });
 }));
 app.patch('/api/transactions/:id/category', wrap(async (req, res) => {
-  const category = String(req.body?.category || ''), allowed = ['Moradia','Alimentação','Transporte','Saúde','Educação','Lazer','Compras','Assinaturas','Fatura','Salário','Outros'];
-  if (!allowed.includes(category)) return res.status(400).json({ error: 'Selecione uma categoria válida.' });
+  const category = normalizeCategory(req.body?.category);
+  if (!CATEGORIES.includes(category)) return res.status(400).json({ error: 'Selecione uma categoria válida.' });
   const data = await readStore(), transaction = data.transactions.find(row => row.id === req.params.id);
   if (!transaction) return res.status(404).json({ error: 'Lançamento não encontrado.' });
   transaction.category = category; await writeStore(data); res.json(transaction);
@@ -415,7 +416,7 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
       const description = String(row.description || row.merchant?.name || 'Transação bancária').slice(0, 100), direction = String(row.type || '').toUpperCase(), type = direction === 'DEBIT' ? 'expense' : direction === 'CREDIT' ? 'income' : rawAmount < 0 ? 'expense' : 'income';
       const transactionDate = String(row.date || '');
       const date = transactionDate.includes('T') ? dateKey(new Date(transactionDate)) : transactionDate.slice(0, 10);
-      const transaction = { id, description, amount, date, category: type === 'expense' ? categoryFor(store, description, row.category || 'Outros') : row.category || 'Outros', type, status: row.status || 'POSTED', source: 'open-finance', account: row.accountId || null, itemId: item.id };
+      const transaction = { id, description, amount, date, category: type === 'expense' ? categoryFor(store, description, row.category || 'Outros') : normalizeCategory(row.category || 'Outros'), type, status: row.status || 'POSTED', source: 'open-finance', account: row.accountId || null, itemId: item.id };
       const existingIndex = transactionIndices.get(id);
       if (existingIndex === undefined) { transactionIndices.set(id, store.transactions.length); store.transactions.push(transaction); added++; }
       else { store.transactions[existingIndex] = { ...store.transactions[existingIndex], ...transaction }; updated++; }
