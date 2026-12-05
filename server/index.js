@@ -334,6 +334,14 @@ app.patch('/api/transactions/:id/category', wrap(async (req, res) => {
   if (!transaction) return res.status(404).json({ error: 'Lançamento não encontrado.' });
   transaction.category = category; await writeStore(data); res.json(transaction);
 }));
+app.patch('/api/transactions/:id/included', wrap(async (req, res) => {
+  if (typeof req.body?.included !== 'boolean') return res.status(400).json({ error: 'Informe se o gasto deve entrar nos totais.' });
+  const data = await readStore(), transaction = data.transactions.find(row => row.id === req.params.id);
+  if (!transaction) return res.status(404).json({ error: 'Lançamento não encontrado.' });
+  if (transaction.source !== 'open-finance' || transaction.type !== 'expense') return res.status(409).json({ error: 'A opção só se aplica às despesas importadas pelo Open Finance.' });
+  transaction.includedInTotals = req.body.included;
+  await writeStore(data); res.json(transaction);
+}));
 app.delete('/api/transactions/:id', wrap(async (req, res) => {
   const data = await readStore(); const item = data.transactions.find(tx => tx.id === req.params.id);
   if (!item) return res.status(404).json({ error: 'Lançamento não encontrado.' });
@@ -416,7 +424,8 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
       const description = String(row.description || row.merchant?.name || 'Transação bancária').slice(0, 100), direction = String(row.type || '').toUpperCase(), type = direction === 'DEBIT' ? 'expense' : direction === 'CREDIT' ? 'income' : rawAmount < 0 ? 'expense' : 'income';
       const transactionDate = String(row.date || '');
       const date = transactionDate.includes('T') ? dateKey(new Date(transactionDate)) : transactionDate.slice(0, 10);
-      const transaction = { id, description, amount, date, category: type === 'expense' ? categoryFor(store, description, row.category || 'Outros') : normalizeCategory(row.category || 'Outros'), type, status: row.status || 'POSTED', source: 'open-finance', account: row.accountId || null, itemId: item.id };
+      const previous = transactionIndices.has(id) ? store.transactions[transactionIndices.get(id)] : null;
+      const transaction = { id, description, amount, date, category: type === 'expense' ? categoryFor(store, description, row.category || 'Outros') : normalizeCategory(row.category || 'Outros'), type, includedInTotals: type !== 'expense' || previous?.includedInTotals === true, status: row.status || 'POSTED', source: 'open-finance', account: row.accountId || null, itemId: item.id };
       const existingIndex = transactionIndices.get(id);
       if (existingIndex === undefined) { transactionIndices.set(id, store.transactions.length); store.transactions.push(transaction); added++; }
       else { store.transactions[existingIndex] = { ...store.transactions[existingIndex], ...transaction }; updated++; }
