@@ -425,7 +425,9 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
       const transactionDate = String(row.date || '');
       const date = transactionDate.includes('T') ? dateKey(new Date(transactionDate)) : transactionDate.slice(0, 10);
       const previous = transactionIndices.has(id) ? store.transactions[transactionIndices.get(id)] : null;
-      const transaction = { id, description, amount, date, category: type === 'expense' ? categoryFor(store, description, row.category || 'Outros') : normalizeCategory(row.category || 'Outros'), type, includedInTotals: type !== 'expense' || previous?.includedInTotals === true, status: row.status || 'POSTED', source: 'open-finance', account: row.accountId || null, itemId: item.id };
+      const transferDetails = [row.category, row.description, row.descriptionRaw, row.operationType, row.paymentData?.reason].filter(Boolean).join(' ');
+      const isTransfer = /same\s*person\s*transfer|transfer(?:e|ê)ncia\s+(?:entre\s+)?(?:minhas\s+)?contas\s+pr[oó]prias|transfer(?:e|ê)ncia\s+de\s+mesma\s+titularidade/i.test(transferDetails);
+      const transaction = { id, description, amount, date, category: type === 'expense' ? categoryFor(store, description, row.category || 'Outros') : normalizeCategory(row.category || 'Outros'), type, isTransfer, includedInTotals: type !== 'expense' || previous?.includedInTotals === true, status: row.status || 'POSTED', source: 'open-finance', account: row.accountId || null, itemId: item.id };
       const existingIndex = transactionIndices.get(id);
       if (existingIndex === undefined) { transactionIndices.set(id, store.transactions.length); store.transactions.push(transaction); added++; }
       else { store.transactions[existingIndex] = { ...store.transactions[existingIndex], ...transaction }; updated++; }
