@@ -22,6 +22,8 @@ Deixe a confirmação de e-mail habilitada em **Authentication → Providers →
 
 O cadastro envia a confirmação automaticamente. A tela informa o endereço de destino e oferece **Reenviar e-mail de confirmação**. O provedor SMTP padrão do Supabase é limitado a testes e só envia para integrantes da organização, com limite de 2 e-mails por hora. Para entregar mensagens aos usuários finais e usar remetente `Finora`, configure SMTP próprio em **Authentication → SMTP Settings**, com um domínio verificado, e defina o nome do remetente como `Finora`.
 
+Em **Authentication → Email Templates → Reset password**, use o assunto `Redefina sua senha do Finora` e cole o HTML de `supabase/templates/reset-password.html`. Em **Authentication → Sign In / Providers → Email**, defina **Email OTP expiration** como `1800` segundos para que o link expire em 30 minutos. Essa validade é compartilhada pelos links de autenticação por e-mail, incluindo confirmação de cadastro, recuperação e troca de e-mail; confira esse impacto antes de alterar o valor em outro ambiente.
+
 O cadastro e o login são geridos pelo Supabase Auth. A API verifica o token da sessão e usa o mesmo token nas consultas ao Postgres, então as políticas de RLS também limitam o acesso no banco. O app escuta mudanças da própria linha do usuário via Supabase Realtime para atualizar os outros dispositivos conectados. A chave publishable/anon pode estar no frontend; `SUPABASE_SERVICE_ROLE_KEY` nunca deve ter prefixo `VITE_` e só é usada pelo backend para a migração antiga e os lembretes push agendados.
 
 ## Rodar app e API em um só Docker
