@@ -89,6 +89,16 @@ async function registerExternalIds(transactions) {
   }
 }
 let apiKeyCache = { value: '', expires: 0 };
+function localizePluggyError(message) {
+  const source = String(message || '').trim();
+  const normalized = source.toLowerCase();
+  if (/item\s+not\s+found/i.test(source)) return 'A conexão bancária não foi encontrada pela instituição. Reconecte o banco para continuar.';
+  if (/item.*(?:can(?:not|'t)|cant)\s+be\s+updated/i.test(source)) return 'A conexão com este banco não pode ser atualizada no momento. Reconecte a instituição ou tente novamente mais tarde.';
+  if (/invalid credentials|unauthori[sz]ed|authentication failed|invalid client/i.test(normalized)) return 'Não foi possível autenticar com a instituição financeira. Verifique a conexão e tente novamente.';
+  if (/rate.?limit|too many requests/i.test(normalized)) return 'Muitas solicitações ao banco. Aguarde um pouco e tente novamente.';
+  if (/[áàâãéêíóôõúç]/i.test(source) || /\b(não|falha|limite|conexão|instituição|banco|verifique|aguarde|tente)\b/i.test(source)) return source;
+  return 'A instituição financeira não conseguiu concluir a solicitação. Tente novamente em instantes.';
+}
 async function pluggy(pathname, options = {}) {
   if (!process.env.PLUGGY_CLIENT_ID || !process.env.PLUGGY_CLIENT_SECRET) {
     const error = new Error('Configure PLUGGY_CLIENT_ID e PLUGGY_CLIENT_SECRET no arquivo .env para conectar o Open Finance.');
@@ -97,12 +107,12 @@ async function pluggy(pathname, options = {}) {
   if (!apiKeyCache.value || apiKeyCache.expires < Date.now()) {
     const auth = await fetch('https://api.pluggy.ai/auth', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clientId: process.env.PLUGGY_CLIENT_ID, clientSecret: process.env.PLUGGY_CLIENT_SECRET }) });
     const result = await auth.json();
-    if (!auth.ok) throw new Error(result.message || 'Falha ao autenticar com a Pluggy.');
+    if (!auth.ok) { const error = new Error(localizePluggyError(result.message || 'Falha ao autenticar com a Pluggy.')); error.status = auth.status; throw error; }
     apiKeyCache = { value: result.apiKey, expires: Date.now() + 100 * 60 * 1000 };
   }
   const response = await fetch(`https://api.pluggy.ai${pathname}`, { ...options, headers: { 'X-API-KEY': apiKeyCache.value, 'Content-Type': 'application/json', ...(options.headers || {}) } });
   const body = response.status === 204 ? null : await response.json().catch(() => ({}));
-  if (!response.ok) { const error = new Error(body.message || 'A Pluggy não conseguiu concluir a solicitação.'); error.status = response.status; throw error; }
+  if (!response.ok) { const error = new Error(localizePluggyError(body.message || 'A Pluggy não conseguiu concluir a solicitação.')); error.status = response.status; throw error; }
   return body;
 }
 const wrap = fn => (req, res) => Promise.resolve(fn(req, res)).catch(error => res.status(error.status || 500).json({ error: error.message || 'Erro interno.' }));
