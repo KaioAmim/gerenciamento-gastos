@@ -716,7 +716,7 @@ app.get('/api/open-finance/items', wrap(async (_req, res) => {
 }));
 app.post('/api/open-finance/sync', wrap(async (_req, res) => {
   const store = await readStore(); let added = 0, updated = 0, refreshRequested = false; const syncedAccounts = [], syncedInvestments = [], syncedLoans = [], unavailableLoanItems = [], unavailableItems = new Set();
-  const isMissingItem = error => error?.status === 404 && /item\s+not\s+found/i.test(error.message || '');
+  const isMissingItem = error => /item\s+not\s+found/i.test(error?.message || '');
   if (_req.body?.requestInstitutionSync !== false) {
     const now = Date.now(), minimumInterval = 60 * 60 * 1000;
     for (const item of store.items) {
@@ -747,8 +747,10 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
     if (accountsResult.status === 'rejected') { if (isMissingItem(accountsResult.reason)) { unavailableItems.add(item.id); continue; } throw accountsResult.reason; }
     const accounts = accountsResult.value;
     if (investmentsResult.status === 'fulfilled') syncedInvestments.push(...investmentsResult.value.map(asset => ({ id: asset.id, itemId: item.id, name: asset.name || asset.subtype || 'Investimento', type: asset.type || 'OTHER', subtype: asset.subtype || '', balance: Number(asset.balance ?? asset.amountWithdrawal ?? asset.amount) || 0, currencyCode: asset.currencyCode || 'BRL', date: asset.date || null, status: asset.status || null })));
+    else if (isMissingItem(investmentsResult.reason)) { unavailableItems.add(item.id); continue; }
     else if (![400, 403, 404].includes(investmentsResult.reason.status)) throw investmentsResult.reason;
     if (loansResult.status === 'fulfilled') syncedLoans.push(...loansResult.value.map(loan => ({ id: loan.id, itemId: item.id, name: loan.productName || loan.kind || 'Crédito contratado', kind: loan.kind || 'LOAN', balance: loan.payments?.contractOutstandingBalance == null ? null : Number(loan.payments.contractOutstandingBalance), contractAmount: Number(loan.contractAmount) || 0, currencyCode: loan.currencyCode || 'BRL', remainingInstallments: Number(loan.installments?.contractRemainingNumber) || 0, updatedAt: loan.date || null })));
+    else if (isMissingItem(loansResult.reason)) { unavailableItems.add(item.id); continue; }
     else if ([400, 403, 404].includes(loansResult.reason.status)) unavailableLoanItems.push(item.id); else throw loansResult.reason;
     const realtimeBalances = await Promise.all(accounts.map(async account => {
       try { return await pluggy(`/accounts/${encodeURIComponent(account.id)}/balance`); } catch { return null; }
@@ -758,16 +760,19 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
       const balance = liveBalance != null && Number.isFinite(Number(liveBalance)) ? Number(liveBalance) : account.balance == null || !Number.isFinite(Number(account.balance)) ? null : Number(account.balance);
       syncedAccounts.push({ id: account.id, itemId: item.id, connector: accountInstitution(account, item.connector || 'Instituição conectada'), provider: item.connector || null, name: account.name || account.marketingName || 'Conta', type: account.type, subtype: account.subtype, number: String(account.number || '').slice(-4), balance, currencyCode: realtimeBalances[index]?.currencyCode || account.currencyCode || 'BRL', creditData: account.creditData ? { brand: account.creditData.brand, availableCreditLimit: account.creditData.availableCreditLimit, creditLimit: account.creditData.creditLimit, balanceDueDate: account.creditData.balanceDueDate, minimumPayment: account.creditData.minimumPayment, status: account.creditData.status } : null, bankData: account.bankData ? { closingBalance: realtimeBalances[index]?.closingBalance ?? account.bankData.closingBalance, automaticallyInvestedBalance: realtimeBalances[index]?.automaticallyInvestedBalance ?? account.bankData.automaticallyInvestedBalance, overdraftUsedLimit: account.bankData.overdraftUsedLimit } : null });
     });
-    const transactionPages = await Promise.all(accounts.map(async account => {
-      const rows = []; let cursor = '';
-      for (let page = 0; page < 20; page++) {
-        const response = await pluggy(`/v2/transactions?accountId=${encodeURIComponent(account.id)}${cursor ? `&after=${encodeURIComponent(cursor)}` : ''}`);
-        rows.push(...(response.results || []));
-        if (!response.next) break;
-        const next = new URL(response.next, 'https://api.pluggy.ai'); cursor = new URLSearchParams(next.search).get('after') || '';
-      }
-      return rows;
-    }));
+    let transactionPages;
+    try {
+      transactionPages = await Promise.all(accounts.map(async account => {
+        const rows = []; let cursor = '';
+        for (let page = 0; page < 20; page++) {
+          const response = await pluggy(`/v2/transactions?accountId=${encodeURIComponent(account.id)}${cursor ? `&after=${encodeURIComponent(cursor)}` : ''}`);
+          rows.push(...(response.results || []));
+          if (!response.next) break;
+          const next = new URL(response.next, 'https://api.pluggy.ai'); cursor = new URLSearchParams(next.search).get('after') || '';
+        }
+        return rows;
+      }));
+    } catch (error) { if (isMissingItem(error)) { unavailableItems.add(item.id); continue; } throw error; }
     for (const rows of transactionPages) for (const row of rows) {
       const result = upsertPluggyTransaction(store, item, row, requestContext.getStore()?.email);
       if (result === 'added') added++;
@@ -780,6 +785,10 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
     syncedAccounts.push(...store.financialAccounts.filter(account => unavailableItems.has(account.itemId)));
     syncedInvestments.push(...store.investments.filter(investment => unavailableItems.has(investment.itemId)));
     syncedLoans.push(...store.loans.filter(loan => unavailableItems.has(loan.itemId)));
+    const uniqueByItemAndId = rows => [...new Map(rows.map(row => [`${row.itemId}:${row.id}`, row])).values()];
+    syncedAccounts.splice(0, syncedAccounts.length, ...uniqueByItemAndId(syncedAccounts));
+    syncedInvestments.splice(0, syncedInvestments.length, ...uniqueByItemAndId(syncedInvestments));
+    syncedLoans.splice(0, syncedLoans.length, ...uniqueByItemAndId(syncedLoans));
   }
   reconcileImportedTransfers(store);
   reconcileImportedExpenses(store);
