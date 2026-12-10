@@ -4,12 +4,12 @@ import helmet from 'helmet';
 import cors from 'cors';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createClient } from '@supabase/supabase-js';
 import { rateLimit } from 'express-rate-limit';
 import * as webpush from 'web-push';
-import { CATEGORIES, normalizeCategory } from '../shared/categories.js';
+import { CATEGORIES, isIncomeCategory, normalizeCategory } from '../shared/categories.js';
 
 const app = express();
 const port = Number(process.env.PORT || 3001);
@@ -23,25 +23,48 @@ const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const supabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
 const supabaseAdmin = supabaseConfigured && supabaseServiceKey ? createClient(supabaseUrl, supabaseServiceKey, { auth: { autoRefreshToken: false, persistSession: false } }) : null;
 const authSessionCache = new Map();
+const loginAttemptStates = new Map();
+const loginUnlockTokens = new Map();
 app.use(helmet({ contentSecurityPolicy: false }));
 const localOrigins = ['http://127.0.0.1:5173', 'http://localhost:5173', 'http://127.0.0.1:3001', 'http://localhost:3001'];
 const vercelOrigins = [process.env.VERCEL_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL].filter(Boolean).map(value => `https://${value}`);
 app.use(cors({ origin(origin, callback) { let trustedDevOrigin = false; if (origin) { try { const url = new URL(origin), host = url.hostname; const octets = host.split('.').map(Number); const privateLan = octets.length === 4 && octets.every(part => Number.isInteger(part) && part >= 0 && part <= 255) && (octets[0] === 10 || (octets[0] === 192 && octets[1] === 168) || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) || (octets[0] === 169 && octets[1] === 254)); trustedDevOrigin = url.protocol === 'http:' && (['localhost','127.0.0.1'].includes(host) || privateLan) && (!url.port || /^\d+$/.test(url.port)); } catch {} } if (!origin || localOrigins.includes(origin) || trustedDevOrigin || vercelOrigins.includes(origin) || origin === process.env.APP_ORIGIN) return callback(null, true); callback(new Error('Origem não autorizada pela API.')); } }));
 const limitResponse = { error: 'Muitas solicitações em pouco tempo. Aguarde um pouco e tente novamente.' };
-const apiLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: 'draft-8', legacyHeaders: false, message: limitResponse, skip: req => req.path === '/health' });
+const isPluggyWebhook = req => req.originalUrl?.split('?')[0] === '/api/open-finance/webhook';
+const apiLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: 'draft-8', legacyHeaders: false, message: limitResponse, skip: req => req.path === '/health' || isPluggyWebhook(req) });
 const expensiveLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 20, standardHeaders: 'draft-8', legacyHeaders: false, message: { error: 'Limite de sincronizações atingido. Aguarde 10 minutos para tentar novamente.' } });
 app.use('/api', apiLimiter);
-app.use('/api/open-finance', (req, res, next) => ['POST','PATCH','DELETE'].includes(req.method) ? expensiveLimiter(req, res, next) : next());
-app.use(express.json({ limit: '10mb' }));
+app.use('/api/open-finance', (req, res, next) => isPluggyWebhook(req) || !['POST','PATCH','DELETE'].includes(req.method) ? next() : expensiveLimiter(req, res, next));
+app.use(express.json({ limit: '10mb', verify: (req, _res, buffer) => { req.rawBody = Buffer.from(buffer); } }));
 
 const emptyStore = () => ({ transactions: [], items: [], goals: [], budgets: {}, billRules: [], billPayments: {}, subscriptions: [], notificationLog: {}, categoryRules: [], financialAccounts: [], investments: [], loans: [], assetsUpdatedAt: null });
 function normalizeStore(data = {}) {
   const empty = emptyStore();
+  const transactions = Array.isArray(data.transactions) ? data.transactions : [];
+  const seenExternalIds = new Set();
+  const uniqueTransactions = transactions.filter(transaction => {
+    if (transaction.source !== 'open-finance') return true;
+    const externalId = transaction.external_id || transaction.id?.replace(/^of-/, '');
+    if (!externalId) return true;
+    if (seenExternalIds.has(externalId)) return false;
+    seenExternalIds.add(externalId);
+    transaction.external_id = externalId;
+    return true;
+  });
+  for (const transaction of uniqueTransactions) {
+    if (transaction.source === 'open-finance' && isIncomeCategory(transaction.category) && transaction.isTransfer) {
+      transaction.type = 'income';
+      transaction.isTransfer = false;
+      transaction.includedInTotals = true;
+      transaction.classificationOverride = true;
+    }
+  }
   return { ...empty, ...data,
-    transactions: Array.isArray(data.transactions) ? data.transactions : [], items: Array.isArray(data.items) ? data.items : [], goals: Array.isArray(data.goals) ? data.goals : [],
+    transactions: uniqueTransactions, items: Array.isArray(data.items) ? data.items : [], goals: Array.isArray(data.goals) ? data.goals : [],
     budgets: data.budgets && typeof data.budgets === 'object' ? data.budgets : {}, billRules: Array.isArray(data.billRules) ? data.billRules : [], billPayments: data.billPayments && typeof data.billPayments === 'object' ? data.billPayments : {},
     subscriptions: Array.isArray(data.subscriptions) ? data.subscriptions : [], notificationLog: data.notificationLog && typeof data.notificationLog === 'object' ? data.notificationLog : {}, categoryRules: Array.isArray(data.categoryRules) ? data.categoryRules : [],
-    financialAccounts: Array.isArray(data.financialAccounts) ? data.financialAccounts : [], investments: Array.isArray(data.investments) ? data.investments : [], loans: Array.isArray(data.loans) ? data.loans : [], assetsUpdatedAt: data.assetsUpdatedAt || null };
+    financialAccounts: Array.isArray(data.financialAccounts) ? data.financialAccounts : [], investments: Array.isArray(data.investments) ? data.investments : [], loans: Array.isArray(data.loans) ? data.loans : [], assetsUpdatedAt: data.assetsUpdatedAt || null,
+    billLinkRules: Array.isArray(data.billLinkRules) ? data.billLinkRules : [] };
 }
 async function readStore() {
   const context = requestContext.getStore();
@@ -55,6 +78,15 @@ async function writeStore(data) {
   if (!context?.userId || !context.supabase) throw new Error('Sessão Supabase ausente.');
   const { error } = await context.supabase.from('finora_user_data').upsert({ user_id: context.userId, data, updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
   if (error) { const failure = new Error(error.message); failure.status = 503; throw failure; }
+}
+async function registerExternalIds(transactions) {
+  const context = requestContext.getStore();
+  if (!context?.userId || !context.supabase) throw new Error('Sessão Supabase ausente.');
+  const rows = transactions.filter(transaction => transaction.source === 'open-finance' && transaction.external_id).map(transaction => ({ user_id: context.userId, external_id: transaction.external_id, transaction_id: transaction.id, updated_at: new Date().toISOString() }));
+  for (let offset = 0; offset < rows.length; offset += 500) {
+    const { error } = await context.supabase.from('finora_transaction_external_ids').upsert(rows.slice(offset, offset + 500), { onConflict: 'user_id,external_id' });
+    if (error) { const failure = new Error(error.message); failure.status = 503; throw failure; }
+  }
 }
 let apiKeyCache = { value: '', expires: 0 };
 async function pluggy(pathname, options = {}) {
@@ -105,10 +137,122 @@ function billInstances(data, month) {
     const dueDay = delta === 0 ? Number(rule.startDate.slice(-2)) : Number(rule.day);
     const day = Math.min(daysInMonth, dueDay || 1), date = `${month}-${String(day).padStart(2, '0')}`;
     const key = `${rule.id}:${month}`;
-    return [{ key, ruleId: rule.id, description: rule.description, amount: rule.amount, category: normalizeCategory(rule.category), date, paid: Boolean(data.billPayments[key]?.paid), frequency: rule.frequency, installment: rule.frequency === 'installment' ? delta + 1 : null, installmentsTotal: rule.frequency === 'installment' ? rule.installmentsTotal : null }];
+    const payment = data.billPayments[key], linked = data.transactions.find(tx => tx.id === payment?.transactionId && tx.source === 'open-finance' && tx.billKey === key && tx.status !== 'PENDING');
+    return [{ key, ruleId: rule.id, description: rule.description, amount: rule.amount, category: normalizeCategory(rule.category), date, paid: Boolean(linked), transactionId: linked?.id || null, transactionDescription: linked?.description || null, frequency: rule.frequency, installment: rule.frequency === 'installment' ? delta + 1 : null, installmentsTotal: rule.frequency === 'installment' ? rule.installmentsTotal : null }];
   }).sort((a, b) => a.date.localeCompare(b.date));
 }
 const daysBetween = (a, b) => Math.round((Date.parse(`${b}T12:00:00Z`) - Date.parse(`${a}T12:00:00Z`)) / 86400000);
+function calendarCandidates(data, transaction) {
+  const transactionDate = new Date(`${transaction.date}T12:00:00Z`);
+  const monthKeys = [-1, 0, 1].map(offset => monthKey(new Date(Date.UTC(transactionDate.getUTCFullYear(), transactionDate.getUTCMonth() + offset, 1))));
+  return monthKeys.flatMap(month => billInstances(data, month)).filter(bill => {
+    const withinAmount = Math.abs(Number(transaction.amount) - Number(bill.amount)) <= Math.max(0.01, Number(bill.amount) * 0.05);
+    return withinAmount && Math.abs(daysBetween(bill.date, transaction.date)) <= 3 && !bill.paid;
+  });
+}
+function nearbyBillInstances(data, transaction) {
+  const transactionDate = new Date(`${transaction.date}T12:00:00Z`);
+  const months = [-1, 0, 1].map(offset => monthKey(new Date(Date.UTC(transactionDate.getUTCFullYear(), transactionDate.getUTCMonth() + offset, 1))));
+  return months.flatMap(month => billInstances(data, month));
+}
+function applyBillLink(data, transaction, bill) {
+  transaction.billOriginal ||= { category: transaction.category, includedInTotals: transaction.includedInTotals, isTransfer: transaction.isTransfer, type: transaction.type };
+  transaction.billKey = bill.key;
+  transaction.category = bill.category;
+  transaction.includedInTotals = true;
+  transaction.isTransfer = false;
+  transaction.type = 'expense';
+  delete transaction.billReviewCandidates;
+  data.billPayments[bill.key] = { paid: true, transactionId: transaction.id, paidAt: new Date().toISOString() };
+  return transaction;
+}
+function reconcileImportedExpense(data, transaction) {
+  if (transaction.type !== 'expense' || transaction.status === 'PENDING' || transaction.isTransfer || transaction.billKey) return;
+  const candidates = calendarCandidates(data, transaction);
+  const description = normalizeMerchant(transaction.description);
+  const learned = (data.billLinkRules || []).filter(rule => description.includes(normalizeMerchant(rule.merchant)));
+  if (learned.length) {
+    const preferredRule = learned.at(-1).billRuleId;
+    const match = candidates.find(candidate => candidate.ruleId === preferredRule);
+    if (match) { applyBillLink(data, transaction, match); return; }
+  }
+  const keywordMatches = candidates.filter(candidate => {
+    const rule = data.billRules.find(entry => entry.id === candidate.ruleId);
+    const keyword = normalizeMerchant(rule?.keyword || rule?.description);
+    return keyword.length > 2 && description.includes(keyword);
+  });
+  if (keywordMatches.length === 1) { applyBillLink(data, transaction, keywordMatches[0]); return; }
+  const exactMatches = nearbyBillInstances(data, transaction).filter(bill => !bill.paid && Math.abs(Number(transaction.amount) - Number(bill.amount)) < 0.01);
+  if (exactMatches.length === 1) { applyBillLink(data, transaction, exactMatches[0]); return; }
+  if (exactMatches.length > 1 && !keywordMatches.length) {
+    transaction.billReviewCandidates = exactMatches.map(candidate => ({ key: candidate.key, description: candidate.description, amount: candidate.amount, date: candidate.date }));
+    return;
+  }
+  const ranked = keywordMatches.length ? keywordMatches : candidates;
+  if (!ranked.length) { delete transaction.billReviewCandidates; return; }
+  if (ranked.length === 1) { applyBillLink(data, transaction, ranked[0]); return; }
+  transaction.billReviewCandidates = ranked.map(candidate => ({ key: candidate.key, description: candidate.description, amount: candidate.amount, date: candidate.date }));
+}
+function reconcileImportedExpenses(data) {
+  let changed = false;
+  for (const transaction of data.transactions) {
+    if (transaction.source !== 'open-finance') continue;
+    const before = JSON.stringify([transaction.billKey || null, transaction.billReviewCandidates || null]);
+    reconcileImportedExpense(data, transaction);
+    if (before !== JSON.stringify([transaction.billKey || null, transaction.billReviewCandidates || null])) changed = true;
+  }
+  return changed;
+}
+function reconcileImportedTransfers(data) {
+  const transactions = data.transactions.filter(transaction => transaction.source === 'open-finance' && transaction.status !== 'PENDING');
+  let changed = false;
+  for (const outgoing of transactions.filter(transaction => transaction.type === 'expense' && !transaction.isTransfer && !transaction.classificationOverride)) {
+    const incoming = transactions.find(transaction => {
+      if (transaction.type !== 'income' || transaction.isTransfer || transaction.classificationOverride) return false;
+      if (Math.abs(Number(transaction.amount) - Number(outgoing.amount)) > 0.01 || Math.abs(daysBetween(outgoing.date, transaction.date)) > 1) return false;
+      const linkedAccounts = outgoing.account && transaction.account && outgoing.account !== transaction.account;
+      const creditCardSettlement = normalizeCategory(outgoing.category) === 'Fatura' && normalizeCategory(transaction.category) === 'Fatura';
+      return linkedAccounts || creditCardSettlement;
+    });
+    if (!incoming) continue;
+    for (const transaction of [outgoing, incoming]) {
+      if (transaction.type !== 'transfer' || !transaction.isTransfer) changed = true;
+      transaction.type = 'transfer'; transaction.isTransfer = true; delete transaction.billReviewCandidates;
+    }
+  }
+  return changed;
+}
+function upsertPluggyTransaction(data, item, row, email) {
+  const externalId = String(row.id || '');
+  if (!externalId) return 'ignored';
+  const transactionDate = String(row.date || '');
+  const date = transactionDate.includes('T') ? dateKey(new Date(transactionDate)) : transactionDate.slice(0, 10);
+  const rawAmount = Number(row.amount || 0), amount = Math.abs(rawAmount);
+  if (!amount || !date) return 'ignored';
+  const id = `of-${externalId}`;
+  const description = String(row.description || row.merchant?.name || 'Transação bancária').slice(0, 100);
+  const direction = String(row.type || '').toUpperCase();
+  const type = direction === 'DEBIT' ? 'expense' : direction === 'CREDIT' ? 'income' : rawAmount < 0 ? 'expense' : 'income';
+  const previousIndex = data.transactions.findIndex(transaction => transaction.source === 'open-finance' && (transaction.external_id || transaction.id?.replace(/^of-/, '')) === externalId);
+  const previous = previousIndex >= 0 ? data.transactions[previousIndex] : null;
+  const transferDetails = [row.category, row.description, row.descriptionRaw, row.operationType, row.paymentData?.reason, row.paymentData?.payer?.name, row.paymentData?.receiver?.name, row.counterparty?.name].filter(Boolean).join(' ');
+  const ownerEmail = String(email || '').toLowerCase();
+  const counterparty = String(row.paymentData?.payer?.name || row.paymentData?.receiver?.name || row.counterparty?.name || '').toLowerCase();
+  const ownerName = normalizeMerchant(requestContext.getStore()?.ownerName || '');
+  const normalizedCounterparty = normalizeMerchant(counterparty);
+  const emailName = normalizeMerchant(ownerEmail.split('@')[0]);
+  const ownIdentityMatch = Boolean(counterparty && ((ownerEmail && counterparty === ownerEmail) || (emailName.length > 2 && normalizedCounterparty === emailName) || (ownerName.length > 2 && (normalizedCounterparty === ownerName || normalizedCounterparty.includes(ownerName)))));
+  const bankCategory = normalizeCategory(row.category);
+  const incomeCategory = isIncomeCategory(bankCategory) ? bankCategory : /salary|payroll|sal[aá]rio|folha/i.test(description) ? 'Salário' : /freelance|freelancer/i.test(description) ? 'Freelancer' : normalizeCategory(row.category || 'Outros');
+  const classifyAsIncome = type === 'income' && isIncomeCategory(incomeCategory);
+  const isTransfer = !classifyAsIncome && (ownIdentityMatch || /same\s*person\s*transfer|own\s+accounts?|transfer(?:e|ê)ncia\s+(?:entre\s+)?(?:minhas\s+)?contas\s+pr[oó]prias|transfer(?:e|ê)ncia\s+de\s+mesma\s+titularidade/i.test(transferDetails));
+  const category = type === 'expense' ? categoryFor(data, description, row.category || 'Outros') : incomeCategory;
+  const preserveClassification = previous?.classificationOverride === true;
+  const transaction = { id, external_id: externalId, description, amount, date, category: preserveClassification ? previous.category : category, type: preserveClassification ? previous.type : isTransfer ? 'transfer' : type, isTransfer: preserveClassification ? false : isTransfer, includedInTotals: preserveClassification ? previous.includedInTotals : type !== 'expense' || previous?.includedInTotals === true, classificationOverride: preserveClassification || classifyAsIncome, status: row.status || 'POSTED', source: 'open-finance', account: row.accountId || null, itemId: item.id };
+  if (previousIndex < 0) data.transactions.push(transaction);
+  else data.transactions[previousIndex] = { ...previous, ...transaction, category: previous.billKey ? previous.category : transaction.category, type: previous.billKey ? 'expense' : transaction.type, isTransfer: previous.billKey ? false : transaction.isTransfer, includedInTotals: previous.billKey ? true : transaction.includedInTotals, billKey: previous.billKey, billOriginal: previous.billOriginal };
+  return previousIndex < 0 ? 'added' : 'updated';
+}
 async function sendDueReminders() {
   if (!pushConfigured || !supabaseAdmin || sendDueReminders.running) return;
   sendDueReminders.running = true;
@@ -136,6 +280,64 @@ async function sendDueReminders() {
 }
 
 app.get('/api/health', (_req, res) => res.json({ ok: true, supabaseConfigured, openFinanceConfigured: Boolean(process.env.PLUGGY_CLIENT_ID && process.env.PLUGGY_CLIENT_SECRET) }));
+app.post('/api/open-finance/webhook', wrap(async (req, res) => {
+  const secret = process.env.PLUGGY_WEBHOOK_SECRET;
+  if (!secret || !supabaseAdmin) return res.status(503).json({ error: 'Configure PLUGGY_WEBHOOK_SECRET e SUPABASE_SERVICE_ROLE_KEY para receber atualizações automáticas.' });
+  const signature = String(req.get('x-pluggy-signature') || '').match(/t=(\d+),v1=([a-f0-9]+)/i);
+  if (!signature || !req.rawBody || Math.abs(Date.now() / 1000 - Number(signature[1])) > 300) return res.status(401).json({ error: 'Assinatura do webhook inválida ou expirada.' });
+  const expected = createHmac('sha256', secret).update(`${signature[1]}.`).update(req.rawBody).digest();
+  const received = Buffer.from(signature[2], 'hex');
+  if (received.length !== expected.length || !timingSafeEqual(received, expected)) return res.status(401).json({ error: 'Assinatura do webhook inválida ou expirada.' });
+  const event = req.body || {};
+  if (event.clientId !== process.env.PLUGGY_CLIENT_ID) return res.status(202).json({ ok: true, ignored: true });
+  const transactionEvent = ['transactions/created', 'transactions/updated'].includes(event.event);
+  const itemEvent = ['item/updated', 'item/error', 'item/waiting_user_input', 'item/waiting_user_action'].includes(event.event);
+  if (!transactionEvent && !itemEvent) return res.status(202).json({ ok: true, ignored: true });
+  const itemId = String(event.itemId || ''), accountId = String(event.accountId || '');
+  if (!itemId || (transactionEvent && !accountId)) return res.status(400).json({ error: 'Evento sem identificadores de conexão e conta.' });
+  const { data: owners, error } = await supabaseAdmin.from('finora_user_data').select('user_id,data');
+  if (error) throw error;
+  const owner = (owners || []).find(row => (row.data?.items || []).some(item => item.id === itemId));
+  if (!owner) return res.status(202).json({ ok: true, ignored: true });
+  await requestContext.run({ userId: owner.user_id, supabase: supabaseAdmin, email: null }, async () => {
+    const store = normalizeStore(owner.data), item = store.items.find(entry => entry.id === itemId);
+    if (itemEvent) {
+      item.status = event.event === 'item/error' ? 'LOGIN_ERROR' : event.event === 'item/waiting_user_input' || event.event === 'item/waiting_user_action' ? 'USER_AUTHORIZATION_PENDING' : 'UPDATED';
+      item.lastWebhookAt = new Date().toISOString();
+      if (event.error?.message) item.errorMessage = String(event.error.message).slice(0, 240);
+      await writeStore(store);
+      return;
+    }
+    let rows = [];
+    if (event.event === 'transactions/created') {
+      const link = event.createdTransactionsLinkV2 || event.createdTransactionsLink;
+      if (!link) return;
+      const url = new URL(link);
+      if (url.hostname !== 'api.pluggy.ai') throw new Error('Endereço de transações do webhook não reconhecido.');
+      let path = `${url.pathname}${url.search}`;
+      for (let page = 0; page < 20 && path; page++) {
+        const result = await pluggy(path), nextRows = Array.isArray(result) ? result : result.results || [];
+        rows.push(...nextRows);
+        if (!result.next) break;
+        const next = new URL(result.next, 'https://api.pluggy.ai'); path = `${next.pathname}${next.search}`;
+      }
+    } else {
+      const ids = Array.isArray(event.transactionIds) ? event.transactionIds : [];
+      for (let offset = 0; offset < ids.length; offset += 500) {
+        const query = new URLSearchParams({ accountId, ids: ids.slice(offset, offset + 500).join(',') });
+        const result = await pluggy(`/v2/transactions?${query}`);
+        rows.push(...(Array.isArray(result) ? result : result.results || []));
+      }
+    }
+    for (const row of rows) upsertPluggyTransaction(store, item, row, null);
+    reconcileImportedTransfers(store);
+    reconcileImportedExpenses(store);
+    store.lastSyncAt = new Date().toISOString();
+    await registerExternalIds(store.transactions);
+    await writeStore(store);
+  });
+  res.json({ ok: true });
+}));
 app.get('/api/cron/reminders', async (req, res) => {
   const secret = process.env.CRON_SECRET;
   if (!secret) return res.status(503).json({ error: 'CRON_SECRET não está configurado.' });
@@ -143,8 +345,101 @@ app.get('/api/cron/reminders', async (req, res) => {
   try { await sendDueReminders(); return res.json({ ok: true }); }
   catch (error) { return res.status(500).json({ error: error.message || 'Não foi possível verificar os lembretes.' }); }
 });
+function unlockEmailConfigured() { return Boolean(process.env.RESEND_API_KEY && process.env.AUTH_EMAIL_FROM && process.env.APP_ORIGIN); }
+async function sendUnlockEmail(email, token) {
+  if (!unlockEmailConfigured()) return false;
+  const response = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(8000),
+    body: JSON.stringify({
+      from: process.env.AUTH_EMAIL_FROM,
+      to: [email],
+      subject: 'Solicitação de desbloqueio da sua conta Finora',
+      html: `<p>Recebemos várias tentativas incorretas de acesso à sua conta Finora.</p><p>Se foi você, confirme abaixo para desbloquear o acesso. Se não foi, ignore esta mensagem.</p><p><a href="${process.env.APP_ORIGIN.replace(/\/$/, '')}/api/auth/unlock?token=${token}">Solicitar desbloqueio da conta</a></p><p>Por segurança, o link expira em 30 minutos.</p>`
+    })
+  });
+  return response.ok;
+}
+function unlockPage(message, token = '') {
+  const form = token ? `<p>Confirme que você solicitou o desbloqueio da sua conta.</p><form method="post" action="/api/auth/unlock"><input type="hidden" name="token" value="${token}"><button type="submit">Confirmar desbloqueio</button></form>` : '';
+  return `<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Desbloqueio · Finora</title><body style="font:16px system-ui;max-width:480px;margin:12vh auto;padding:24px;color:#25283a"><h1>Finora</h1><p>${message}</p>${form}</body></html>`;
+}
+app.get('/api/auth/unlock', (req, res) => {
+  const token = String(req.query.token || '');
+  const tokenHash = createHash('sha256').update(token).digest('hex');
+  const record = loginUnlockTokens.get(tokenHash);
+  if (!record || record.expiresAt <= Date.now()) return res.status(400).type('html').send(unlockPage('Este link expirou ou já foi utilizado.'));
+  return res.type('html').send(unlockPage('Desbloqueio da conta', token));
+});
+app.post('/api/auth/unlock', express.urlencoded({ extended: false, limit: '2kb' }), (req, res) => {
+  const token = String(req.body?.token || '');
+  const tokenHash = createHash('sha256').update(token).digest('hex');
+  const record = loginUnlockTokens.get(tokenHash);
+  if (!record || record.expiresAt <= Date.now()) {
+    loginUnlockTokens.delete(tokenHash);
+    return res.status(400).type('html').send(unlockPage('Este link expirou ou já foi utilizado.'));
+  }
+  const state = loginAttemptStates.get(record.key);
+  if (state) loginAttemptStates.set(record.key, { ...state, failures: 0, lockLevel: 0, lockUntil: 0, unlockEmailSent: true, updatedAt: Date.now() });
+  loginUnlockTokens.delete(tokenHash);
+  return res.type('html').send(unlockPage('Conta desbloqueada. Você já pode voltar ao Finora e entrar novamente.'));
+});
+app.post('/api/auth/login', wrap(async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  if (!supabaseConfigured) return res.status(503).json({ error: 'Configure VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY no arquivo .env.' });
+  if (!email || email.length > 254 || !password || password.length > 128) return res.status(400).json({ error: 'Informe um e-mail e uma senha válidos.' });
+
+  const key = createHash('sha256').update(email).digest('hex');
+  const now = Date.now();
+  let state = loginAttemptStates.get(key) || { failures: 0, lockLevel: 0, lockUntil: 0, updatedAt: now };
+  if (state.updatedAt + 24 * 60 * 60 * 1000 <= now) state = { failures: 0, lockLevel: 0, lockUntil: 0, updatedAt: now };
+  if (state.lockUntil > now) {
+    const retryAfterSeconds = Math.ceil((state.lockUntil - now) / 1000);
+    res.set('Retry-After', String(retryAfterSeconds));
+    return res.status(429).json({ error: 'Acesso temporariamente bloqueado.', retryAfterSeconds, lockLevel: state.lockLevel });
+  }
+
+  const authClient = createClient(supabaseUrl, supabaseAnonKey, { auth: { autoRefreshToken: false, persistSession: false } });
+  const { data, error } = await authClient.auth.signInWithPassword({ email, password });
+  if (error) {
+    if (/invalid login credentials|invalid_credentials/i.test(`${error.code || ''} ${error.message || ''}`)) {
+      state.failures += 1;
+      state.updatedAt = now;
+      if (state.failures >= 5) {
+        state.failures = 0;
+        state.lockLevel = Math.min(state.lockLevel + 1, 3);
+        const duration = [60_000, 5 * 60_000, 10 * 60_000][state.lockLevel - 1];
+        state.lockUntil = now + duration;
+        let unlockEmailSent = false;
+        const unlockEmailDue = state.lockLevel === 3 && !state.unlockEmailSent;
+        if (state.lockLevel === 3 && !state.unlockEmailSent) {
+          const token = randomBytes(32).toString('base64url');
+          const tokenHash = createHash('sha256').update(token).digest('hex');
+          try {
+            unlockEmailSent = await sendUnlockEmail(email, token);
+            if (unlockEmailSent) {
+              state.unlockEmailSent = true;
+              loginUnlockTokens.set(tokenHash, { key, expiresAt: now + 30 * 60_000 });
+            }
+          } catch (mailError) { console.error('Falha ao enviar e-mail de desbloqueio:', mailError.message); }
+        }
+        loginAttemptStates.set(key, state);
+        const retryAfterSeconds = Math.ceil(duration / 1000);
+        res.set('Retry-After', String(retryAfterSeconds));
+        return res.status(429).json({ error: `Acesso bloqueado por ${state.lockLevel === 1 ? '1 minuto' : state.lockLevel === 2 ? '5 minutos' : '10 minutos'}.`, retryAfterSeconds, lockLevel: state.lockLevel, unlockEmailDue, unlockEmailSent: state.unlockEmailSent });
+      }
+      loginAttemptStates.set(key, state);
+    }
+    return res.status(401).json({ error: 'E-mail ou senha incorretos.' });
+  }
+
+  loginAttemptStates.delete(key);
+  return res.json({ user: data.user, session: data.session });
+}));
 app.use('/api', async (req, res, next) => {
-  if (req.path === '/health' || req.path === '/cron/reminders') return next();
+  if (req.path === '/health' || req.path === '/cron/reminders' || req.path === '/auth/login' || req.path === '/auth/unlock') return next();
   if (!supabaseConfigured) return res.status(503).json({ error: 'Configure VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY no arquivo .env.' });
   const token = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i)?.[1];
   if (!token || token.length > 8192) return res.status(401).json({ error: 'Entre na sua conta para acessar seus dados.' });
@@ -154,11 +449,11 @@ app.use('/api', async (req, res, next) => {
       const authClient = createClient(supabaseUrl, supabaseAnonKey, { auth: { autoRefreshToken: false, persistSession: false } });
       const { data: { user }, error } = await authClient.auth.getUser(token);
       if (error || !user) return res.status(401).json({ error: 'Sua sessão expirou. Entre novamente.' });
-      session = { userId: user.id, email: user.email, supabase: createClient(supabaseUrl, supabaseAnonKey, { global: { headers: { Authorization: `Bearer ${token}` } }, auth: { autoRefreshToken: false, persistSession: false } }), expiresAt: Date.now() + 30_000 };
+      session = { userId: user.id, email: user.email, ownerName: user.user_metadata?.full_name || user.user_metadata?.name || '', supabase: createClient(supabaseUrl, supabaseAnonKey, { global: { headers: { Authorization: `Bearer ${token}` } }, auth: { autoRefreshToken: false, persistSession: false } }), expiresAt: Date.now() + 30_000 };
       if (authSessionCache.size > 500) for (const [key, value] of authSessionCache) if (value.expiresAt <= Date.now()) authSessionCache.delete(key);
       authSessionCache.set(cacheKey, session);
     }
-    requestContext.run({ userId: session.userId, email: session.email, supabase: session.supabase }, next);
+    requestContext.run({ userId: session.userId, email: session.email, ownerName: session.ownerName, supabase: session.supabase }, next);
   } catch { return res.status(401).json({ error: 'Não foi possível validar sua sessão Supabase.' }); }
 });
 app.get('/api/bootstrap', wrap(async (_req, res) => {
@@ -170,13 +465,19 @@ app.get('/api/bootstrap', wrap(async (_req, res) => {
     const similarity = a === b ? 1 : a.length > 2 && b.length > 2 && (a.includes(b) || b.includes(a)) ? .8 : 0;
     if (similarity) duplicates.push({ manualId: local.id, importedId: bank.id, description: local.description, importedDescription: bank.description, amount: local.amount, date: local.date, importedDate: bank.date, confidence: days === 0 && similarity === 1 ? 'high' : 'possible' });
   }
-  res.json({ transactions: data.transactions, accounts: data.items.map(item => ({ id: item.id, connector: item.connector || 'Instituição conectada', status: item.status || 'UPDATED', updatedAt: item.updatedAt || item.createdAt })), goals: data.goals, assets: { accounts: data.financialAccounts, investments: data.investments, loans: data.loans, updatedAt: data.assetsUpdatedAt }, duplicates, categoryRules: data.categoryRules });
+  const billReviewCount = data.transactions.filter(transaction => Array.isArray(transaction.billReviewCandidates) && transaction.billReviewCandidates.length > 1).length;
+  res.json({ transactions: data.transactions, accounts: data.items.map(item => ({ id: item.id, connector: item.connector || 'Instituição conectada', status: item.status || 'UPDATED', updatedAt: item.updatedAt || item.createdAt })), goals: data.goals, assets: { accounts: data.financialAccounts, investments: data.investments, loans: data.loans, updatedAt: data.assetsUpdatedAt }, duplicates, categoryRules: data.categoryRules, lastSyncAt: data.lastSyncAt || null, billReviewCount });
 }));
-app.get('/api/transactions', wrap(async (_req, res) => res.json((await readStore()).transactions)));
+app.get('/api/transactions', wrap(async (_req, res) => {
+  const data = await readStore();
+  const transfersChanged = reconcileImportedTransfers(data), billsChanged = reconcileImportedExpenses(data);
+  if (transfersChanged || billsChanged) await writeStore(data);
+  res.json(data.transactions);
+}));
 app.get('/api/categories/rules', wrap(async (_req, res) => res.json((await readStore()).categoryRules)));
 app.post('/api/categories/rules', wrap(async (req, res) => {
   const merchant = String(req.body?.merchant || '').trim(), category = normalizeCategory(req.body?.category);
-  if (merchant.length < 2 || merchant.length > 80 || !CATEGORIES.includes(category) || ['Salário','Freelancer'].includes(category)) return res.status(400).json({ error: 'Informe um estabelecimento e uma categoria válidos.' });
+  if (merchant.length < 2 || merchant.length > 80 || !CATEGORIES.includes(category) || isIncomeCategory(category)) return res.status(400).json({ error: 'Informe um estabelecimento e uma categoria válidos.' });
   const data = await readStore(), normalized = normalizeMerchant(merchant);
   const rule = data.categoryRules.find(entry => normalizeMerchant(entry.merchant) === normalized);
   if (rule) rule.category = category; else data.categoryRules.push({ id: randomUUID(), merchant, category });
@@ -238,7 +539,7 @@ app.post('/api/bills/rules', wrap(async (req, res) => {
   const [year, month, date] = String(startDate || '').split('-').map(Number);
   if (!String(description || '').trim() || !Number.isFinite(Number(amount)) || Number(amount) <= 0 || !Number.isInteger(day) || day < 1 || day > 31 || !['once','monthly','installment'].includes(frequency) || !year || month < 1 || month > 12 || date < 1 || date > 31 || (frequency === 'installment' && (!Number.isInteger(installmentsTotal) || installmentsTotal < 2 || installmentsTotal > 48))) return res.status(400).json({ error: 'Confira descrição, valor, vencimento e recorrência.' });
   const data = await readStore(); const rule = { id: randomUUID(), description: String(description).trim().slice(0, 100), amount: Number(amount), category: normalizeCategory(category || 'Outros'), day, startDate: `${String(year).padStart(4,'0')}-${String(month).padStart(2,'0')}-${String(date).padStart(2,'0')}`, frequency, installmentsTotal: frequency === 'installment' ? installmentsTotal : null, active: true };
-  data.billRules.push(rule); await writeStore(data); res.status(201).json(rule);
+  data.billRules.push(rule); reconcileImportedExpenses(data); await writeStore(data); res.status(201).json(rule);
 }));
 app.patch('/api/bills/rules/:id', wrap(async (req, res) => {
   const { description, amount, category, day, startDate, frequency, installmentsTotal } = req.body || {};
@@ -247,33 +548,20 @@ app.patch('/api/bills/rules/:id', wrap(async (req, res) => {
   const data = await readStore(), rule = data.billRules.find(entry => entry.id === req.params.id);
   if (!rule) return res.status(404).json({ error: 'Regra de conta não encontrada.' });
   Object.assign(rule, { description: String(description).trim().slice(0, 100), amount: Number(amount), category: normalizeCategory(category || 'Outros'), day, startDate: `${String(year).padStart(4,'0')}-${String(month).padStart(2,'0')}-${String(date).padStart(2,'0')}`, frequency, installmentsTotal: frequency === 'installment' ? installmentsTotal : null });
+  for (const tx of data.transactions) if (tx.billKey?.startsWith(`${rule.id}:`)) tx.category = rule.category;
+  reconcileImportedExpenses(data);
   await writeStore(data); res.json(rule);
 }));
 app.delete('/api/bills/rules/:id', wrap(async (req, res) => {
   const data = await readStore(), id = req.params.id, rule = data.billRules.find(entry => entry.id === id);
   if (!rule) return res.status(404).json({ error: 'Regra de conta não encontrada.' });
   const keys = Object.keys(data.billPayments).filter(key => key.startsWith(`${id}:`));
-  keys.forEach(key => { if (!data.billPayments[key]?.paid) delete data.billPayments[key]; });
+  for (const tx of data.transactions) if (tx.billKey?.startsWith(`${id}:`)) { const snapshot = tx.billOriginal; if (snapshot) { tx.category = snapshot.category; tx.includedInTotals = snapshot.includedInTotals; tx.isTransfer = snapshot.isTransfer; } delete tx.billKey; delete tx.billOriginal; }
+  keys.forEach(key => { delete data.billPayments[key]; }); data.transactions = data.transactions.filter(tx => !keys.some(key => tx.id === `scheduled-${key}`));
   data.billRules = data.billRules.filter(entry => entry.id !== id); data.notificationLog = Object.fromEntries(Object.entries(data.notificationLog).filter(([key]) => !key.includes(`:${id}:`)));
   await writeStore(data); res.status(204).end();
 }));
 app.get('/api/bills', wrap(async (req, res) => res.json(billInstances(await readStore(), req.query.month))));
-app.patch('/api/bills/:key', wrap(async (req, res) => {
-  const key = req.params.key, paid = req.body?.paid;
-  if (typeof paid !== 'boolean') return res.status(400).json({ error: 'Informe o estado de pagamento.' });
-  const data = await readStore(), bill = billInstances(data, key.split(':').at(-1)).find(item => item.key === key);
-  if (!bill) return res.status(404).json({ error: 'Conta agendada não encontrada.' });
-  if (paid) {
-    let tx = data.transactions.find(item => item.id === `scheduled-${key}`);
-    if (!tx) { tx = { id: `scheduled-${key}`, description: bill.description, amount: bill.amount, date: bill.date, category: bill.category, type: 'expense', source: 'scheduled', billKey: key }; data.transactions.push(tx); }
-    data.billPayments[key] = { paid: true, transactionId: tx.id, paidAt: new Date().toISOString() };
-  } else {
-    const transactionId = data.billPayments[key]?.transactionId;
-    if (transactionId && data.transactions.some(item => item.id === transactionId && item.source === 'scheduled')) data.transactions = data.transactions.filter(item => item.id !== transactionId);
-    data.billPayments[key] = { paid: false };
-  }
-  await writeStore(data); res.json({ ...bill, paid });
-}));
 app.get('/api/push/public-key', (_req, res) => pushConfigured ? res.json({ key: process.env.VAPID_PUBLIC_KEY }) : res.status(503).json({ error: 'Configure as chaves VAPID no .env para ativar lembretes com o app fechado.' }));
 app.post('/api/push/subscribe', wrap(async (req, res) => {
   if (!pushConfigured) return res.status(503).json({ error: 'Configure as chaves VAPID no .env para ativar notificações.' });
@@ -294,7 +582,9 @@ app.post('/api/transactions', wrap(async (req, res) => {
   if (!String(description || '').trim() || !Number.isFinite(Number(amount)) || Number(amount) <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(date || '') || !['income', 'expense'].includes(type)) return res.status(400).json({ error: 'Confira descrição, valor, data e tipo.' });
   const data = await readStore();
   const cleanDescription = String(description).trim().slice(0, 100);
-  const tx = { id: randomUUID(), description: cleanDescription, amount: Number(amount), date, category: type === 'expense' ? categoryFor(data, cleanDescription, category) : normalizeCategory(category || 'Salário'), type, source: 'manual' };
+  const normalizedCategory = type === 'expense' ? categoryFor(data, cleanDescription, category) : normalizeCategory(category || 'Salário');
+  const normalizedType = isIncomeCategory(normalizedCategory) ? 'income' : type;
+  const tx = { id: randomUUID(), description: cleanDescription, amount: Number(amount), date, category: normalizedCategory, type: normalizedType, source: 'manual' };
   data.transactions.unshift(tx); await writeStore(data); res.status(201).json(tx);
 }));
 app.patch('/api/transactions/:id', wrap(async (req, res) => {
@@ -306,8 +596,8 @@ app.patch('/api/transactions/:id', wrap(async (req, res) => {
   transaction.description = String(description).trim().slice(0, 100);
   transaction.amount = Number(amount);
   transaction.date = date;
-  transaction.type = type;
   transaction.category = type === 'expense' ? normalizeCategory(category) : normalizeCategory(category || 'Salário');
+  transaction.type = isIncomeCategory(transaction.category) ? 'income' : type;
   await writeStore(data); res.json(transaction);
 }));
 app.post('/api/transactions/import-legacy', wrap(async (req, res) => {
@@ -332,14 +622,70 @@ app.patch('/api/transactions/:id/category', wrap(async (req, res) => {
   if (!CATEGORIES.includes(category)) return res.status(400).json({ error: 'Selecione uma categoria válida.' });
   const data = await readStore(), transaction = data.transactions.find(row => row.id === req.params.id);
   if (!transaction) return res.status(404).json({ error: 'Lançamento não encontrado.' });
-  transaction.category = category; await writeStore(data); res.json(transaction);
+  if (transaction.billKey) return res.status(409).json({ error: 'A categoria desta saída vem da conta vinculada. Remova o vínculo para alterar a categoria.' });
+  transaction.category = category;
+  transaction.classificationOverride = true;
+  if (isIncomeCategory(category)) {
+    transaction.type = 'income'; transaction.isTransfer = false; transaction.includedInTotals = true;
+  }
+  await writeStore(data); res.json(transaction);
 }));
 app.patch('/api/transactions/:id/included', wrap(async (req, res) => {
   if (typeof req.body?.included !== 'boolean') return res.status(400).json({ error: 'Informe se o gasto deve entrar nos totais.' });
   const data = await readStore(), transaction = data.transactions.find(row => row.id === req.params.id);
   if (!transaction) return res.status(404).json({ error: 'Lançamento não encontrado.' });
   if (transaction.source !== 'open-finance' || transaction.type !== 'expense') return res.status(409).json({ error: 'A opção só se aplica às despesas importadas pelo Open Finance.' });
+  if (transaction.billKey) return res.status(409).json({ error: 'Esta saída está vinculada a uma conta e já é contabilizada. Remova o vínculo para alterar isso.' });
   transaction.includedInTotals = req.body.included;
+  await writeStore(data); res.json(transaction);
+}));
+app.patch('/api/transactions/:id/bill', wrap(async (req, res) => {
+  const billKey = req.body?.billKey;
+  if (billKey !== null && typeof billKey !== 'string') return res.status(400).json({ error: 'Selecione uma conta válida.' });
+  const data = await readStore(), transaction = data.transactions.find(row => row.id === req.params.id);
+  if (!transaction) return res.status(404).json({ error: 'Lançamento não encontrado.' });
+  if (transaction.source !== 'open-finance' || transaction.type !== 'expense' || transaction.status === 'PENDING' || isIncomeCategory(transaction.category)) return res.status(409).json({ error: 'Vincule uma saída efetivada do Open Finance.' });
+  const target = billKey ? billInstances(data, billKey.split(':').at(-1)).find(item => item.key === billKey) : null;
+  if (billKey && !target) return res.status(404).json({ error: 'Conta agendada não encontrada.' });
+  const existingPayment = target && data.billPayments[target.key];
+  if (target && existingPayment?.transactionId && existingPayment.transactionId !== transaction.id && data.transactions.some(tx => tx.id === existingPayment.transactionId && tx.source === 'open-finance' && tx.billKey === target.key && tx.status !== 'PENDING')) return res.status(409).json({ error: 'Esta conta já está vinculada a outra saída.' });
+  const oldKey = transaction.billKey;
+  if (oldKey) {
+    const snapshot = transaction.billOriginal;
+    if (snapshot) { transaction.category = snapshot.category; transaction.includedInTotals = snapshot.includedInTotals; transaction.isTransfer = snapshot.isTransfer; transaction.type = snapshot.type || 'expense'; }
+    delete transaction.billKey; delete transaction.billOriginal;
+    if (data.billPayments[oldKey]?.transactionId === transaction.id) delete data.billPayments[oldKey];
+    data.transactions = data.transactions.filter(tx => tx.id !== `scheduled-${oldKey}`);
+  }
+  if (target) {
+    transaction.billOriginal ||= { category: transaction.category, includedInTotals: transaction.includedInTotals, isTransfer: transaction.isTransfer, type: transaction.type };
+    transaction.billKey = target.key; transaction.category = target.category; transaction.includedInTotals = true; transaction.isTransfer = false;
+    transaction.type = 'expense';
+    data.billPayments[target.key] = { paid: true, transactionId: transaction.id, paidAt: new Date().toISOString() };
+    data.transactions = data.transactions.filter(tx => tx.id !== `scheduled-${target.key}`);
+    const merchant = String(transaction.description || '').trim();
+    const learnedRule = data.billLinkRules.find(rule => normalizeMerchant(rule.merchant) === normalizeMerchant(merchant));
+    if (learnedRule) learnedRule.billRuleId = target.ruleId;
+    else data.billLinkRules.push({ id: randomUUID(), merchant, billRuleId: target.ruleId });
+  }
+  await writeStore(data); res.json(transaction);
+}));
+app.patch('/api/transactions/:id/bill-review', wrap(async (req, res) => {
+  const billKey = req.body?.billKey;
+  if (billKey !== null && typeof billKey !== 'string') return res.status(400).json({ error: 'Escolha uma conta ou descarte esta sugestão.' });
+  const data = await readStore(), transaction = data.transactions.find(row => row.id === req.params.id);
+  if (!transaction || !Array.isArray(transaction.billReviewCandidates)) return res.status(404).json({ error: 'Sugestão de vínculo não encontrada.' });
+  if (billKey === null) { delete transaction.billReviewCandidates; await writeStore(data); return res.json(transaction); }
+  if (!transaction.billReviewCandidates.some(candidate => (typeof candidate === 'string' ? candidate : candidate.key) === billKey)) return res.status(409).json({ error: 'A conta escolhida não faz parte das sugestões.' });
+  const bill = billInstances(data, billKey.split(':').at(-1)).find(candidate => candidate.key === billKey);
+  if (!bill || bill.paid) return res.status(409).json({ error: 'Esta conta já foi paga ou não está mais disponível.' });
+  const activeLink = data.transactions.some(row => row.id !== transaction.id && row.billKey === billKey && row.status !== 'PENDING');
+  if (activeLink) return res.status(409).json({ error: 'Esta conta já está vinculada a outra saída.' });
+  applyBillLink(data, transaction, bill);
+  const merchant = String(transaction.description || '').trim();
+  const learnedRule = data.billLinkRules.find(rule => normalizeMerchant(rule.merchant) === normalizeMerchant(merchant));
+  if (learnedRule) learnedRule.billRuleId = bill.ruleId;
+  else data.billLinkRules.push({ id: randomUUID(), merchant, billRuleId: bill.ruleId });
   await writeStore(data); res.json(transaction);
 }));
 app.delete('/api/transactions/:id', wrap(async (req, res) => {
@@ -347,10 +693,12 @@ app.delete('/api/transactions/:id', wrap(async (req, res) => {
   if (!item) return res.status(404).json({ error: 'Lançamento não encontrado.' });
   if (item.source === 'open-finance') return res.status(409).json({ error: 'Lançamentos importados são preservados como histórico.' });
   if (item.source === 'scheduled') return res.status(409).json({ error: 'Altere o pagamento pelo calendário de contas.' });
-  data.transactions = data.transactions.filter(tx => tx.id !== req.params.id); await writeStore(data); res.status(204).end();
+  data.transactions = data.transactions.filter(tx => tx.id !== req.params.id); for (const [key, payment] of Object.entries(data.billPayments)) if (payment?.transactionId === req.params.id) delete data.billPayments[key]; await writeStore(data); res.status(204).end();
 }));
 app.post('/api/open-finance/connect-token', wrap(async (_req, res) => {
-  const result = await pluggy('/connect_token', { method: 'POST', body: JSON.stringify({ options: { clientUserId: requestContext.getStore()?.userId || 'finora-local-user' } }) });
+  const options = { clientUserId: requestContext.getStore()?.userId || 'finora-local-user' };
+  if (process.env.APP_ORIGIN && process.env.PLUGGY_WEBHOOK_SECRET && supabaseAdmin) options.webhookUrl = `${process.env.APP_ORIGIN.replace(/\/$/, '')}/api/open-finance/webhook`;
+  const result = await pluggy('/connect_token', { method: 'POST', body: JSON.stringify({ options }) });
   res.json({ accessToken: result.accessToken });
 }));
 app.post('/api/open-finance/items', wrap(async (req, res) => {
@@ -383,7 +731,6 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
     for (let page = 1; page <= 100; page++) { url.searchParams.set('page', String(page)); const response = await pluggy(`${url.pathname}${url.search}`), rows = Array.isArray(response) ? response : response.results || []; results.push(...rows); if (page >= Number(response.totalPages || 1) || !rows.length) break; }
     return results;
   };
-  const transactionIndices = new Map(store.transactions.map((transaction, index) => [transaction.id, index]));
   for (const item of store.items) {
     const itemPath = `/items/${encodeURIComponent(item.id)}`;
     const [detailsResult, accountsResult, investmentsResult, loansResult] = await Promise.allSettled([
@@ -418,23 +765,17 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
       return rows;
     }));
     for (const rows of transactionPages) for (const row of rows) {
-      const id = `of-${row.id}`;
-      const rawAmount = Number(row.amount || 0), amount = Math.abs(rawAmount);
-      if (!amount || !row.date) continue;
-      const description = String(row.description || row.merchant?.name || 'Transação bancária').slice(0, 100), direction = String(row.type || '').toUpperCase(), type = direction === 'DEBIT' ? 'expense' : direction === 'CREDIT' ? 'income' : rawAmount < 0 ? 'expense' : 'income';
-      const transactionDate = String(row.date || '');
-      const date = transactionDate.includes('T') ? dateKey(new Date(transactionDate)) : transactionDate.slice(0, 10);
-      const previous = transactionIndices.has(id) ? store.transactions[transactionIndices.get(id)] : null;
-      const transferDetails = [row.category, row.description, row.descriptionRaw, row.operationType, row.paymentData?.reason].filter(Boolean).join(' ');
-      const isTransfer = /same\s*person\s*transfer|transfer(?:e|ê)ncia\s+(?:entre\s+)?(?:minhas\s+)?contas\s+pr[oó]prias|transfer(?:e|ê)ncia\s+de\s+mesma\s+titularidade/i.test(transferDetails);
-      const transaction = { id, description, amount, date, category: type === 'expense' ? categoryFor(store, description, row.category || 'Outros') : normalizeCategory(row.category || 'Outros'), type, isTransfer, includedInTotals: type !== 'expense' || previous?.includedInTotals === true, status: row.status || 'POSTED', source: 'open-finance', account: row.accountId || null, itemId: item.id };
-      const existingIndex = transactionIndices.get(id);
-      if (existingIndex === undefined) { transactionIndices.set(id, store.transactions.length); store.transactions.push(transaction); added++; }
-      else { store.transactions[existingIndex] = { ...store.transactions[existingIndex], ...transaction }; updated++; }
+      const result = upsertPluggyTransaction(store, item, row, requestContext.getStore()?.email);
+      if (result === 'added') added++;
+      else if (result === 'updated') updated++;
     }
   }
+  reconcileImportedTransfers(store);
+  reconcileImportedExpenses(store);
+  store.lastSyncAt = new Date().toISOString();
   store.financialAccounts = syncedAccounts; store.investments = syncedInvestments; store.loans = syncedLoans; store.assetsUpdatedAt = new Date().toISOString();
-  await writeStore(store); res.json({ added, updated, refreshRequested, assetsUpdatedAt: store.assetsUpdatedAt, unavailableLoanItems });
+  await registerExternalIds(store.transactions);
+  await writeStore(store); res.json({ added, updated, refreshRequested, syncedAt: store.lastSyncAt, assetsUpdatedAt: store.assetsUpdatedAt, unavailableLoanItems });
 }));
 app.delete('/api/open-finance/items/:id', wrap(async (req, res) => {
   const store = await readStore(); const id = req.params.id;

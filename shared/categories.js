@@ -51,3 +51,5 @@ export function normalizeCategory(value) {
   if (/\b(salary|payroll)\b/.test(normalized)) return 'Salário';
   return 'Outros';
 }
+
+export const isIncomeCategory = value => ['Salário', 'Freelancer'].includes(normalizeCategory(value));
