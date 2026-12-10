@@ -51,14 +51,6 @@ function normalizeStore(data = {}) {
     transaction.external_id = externalId;
     return true;
   });
-  for (const transaction of uniqueTransactions) {
-    if (transaction.source === 'open-finance' && isIncomeCategory(transaction.category) && transaction.isTransfer) {
-      transaction.type = 'income';
-      transaction.isTransfer = false;
-      transaction.includedInTotals = true;
-      transaction.classificationOverride = true;
-    }
-  }
   return { ...empty, ...data,
     transactions: uniqueTransactions, items: Array.isArray(data.items) ? data.items : [], goals: Array.isArray(data.goals) ? data.goals : [],
     budgets: data.budgets && typeof data.budgets === 'object' ? data.budgets : {}, billRules: Array.isArray(data.billRules) ? data.billRules : [], billPayments: data.billPayments && typeof data.billPayments === 'object' ? data.billPayments : {},
@@ -216,9 +208,9 @@ function reconcileImportedExpenses(data) {
 function reconcileImportedTransfers(data) {
   const transactions = data.transactions.filter(transaction => transaction.source === 'open-finance' && transaction.status !== 'PENDING');
   let changed = false;
-  for (const outgoing of transactions.filter(transaction => transaction.type === 'expense' && !transaction.isTransfer && !transaction.classificationOverride)) {
+  for (const outgoing of transactions.filter(transaction => transaction.type === 'expense' && !transaction.isTransfer && !transaction.classificationOverride && !transaction.manualClassification)) {
     const incoming = transactions.find(transaction => {
-      if (transaction.type !== 'income' || transaction.isTransfer || transaction.classificationOverride) return false;
+      if (transaction.type !== 'income' || transaction.isTransfer || transaction.classificationOverride || transaction.manualClassification) return false;
       if (Math.abs(Number(transaction.amount) - Number(outgoing.amount)) > 0.01 || Math.abs(daysBetween(outgoing.date, transaction.date)) > 1) return false;
       const linkedAccounts = outgoing.account && transaction.account && outgoing.account !== transaction.account;
       const creditCardSettlement = normalizeCategory(outgoing.category) === 'Fatura' && normalizeCategory(transaction.category) === 'Fatura';
@@ -257,8 +249,9 @@ function upsertPluggyTransaction(data, item, row, email) {
   const classifyAsIncome = type === 'income' && isIncomeCategory(incomeCategory);
   const isTransfer = !classifyAsIncome && (ownIdentityMatch || /same\s*person\s*transfer|own\s+accounts?|transfer(?:e|ê)ncia\s+(?:entre\s+)?(?:minhas\s+)?contas\s+pr[oó]prias|transfer(?:e|ê)ncia\s+de\s+mesma\s+titularidade/i.test(transferDetails));
   const category = type === 'expense' ? categoryFor(data, description, row.category || 'Outros') : incomeCategory;
-  const preserveClassification = previous?.classificationOverride === true;
-  const transaction = { id, external_id: externalId, description, amount, date, category: preserveClassification ? previous.category : category, type: preserveClassification ? previous.type : isTransfer ? 'transfer' : type, isTransfer: preserveClassification ? false : isTransfer, includedInTotals: preserveClassification ? previous.includedInTotals : type !== 'expense' || previous?.includedInTotals === true, classificationOverride: preserveClassification || classifyAsIncome, status: row.status || 'POSTED', source: 'open-finance', account: row.accountId || null, itemId: item.id };
+  const manualClassification = previous?.manualClassification === true;
+  const preserveClassification = previous?.classificationOverride === true || manualClassification;
+  const transaction = { id, external_id: externalId, description, amount, date, category: preserveClassification ? previous.category : category, type: preserveClassification ? previous.type : isTransfer ? 'transfer' : type, isTransfer: preserveClassification ? previous.isTransfer === true : isTransfer, includedInTotals: preserveClassification ? previous.includedInTotals : type !== 'expense' || previous?.includedInTotals === true, classificationOverride: previous?.classificationOverride === true || classifyAsIncome, manualClassification, status: row.status || 'POSTED', source: 'open-finance', account: row.accountId || null, itemId: item.id };
   if (previousIndex < 0) data.transactions.push(transaction);
   else data.transactions[previousIndex] = { ...previous, ...transaction, category: previous.billKey ? previous.category : transaction.category, type: previous.billKey ? 'expense' : transaction.type, isTransfer: previous.billKey ? false : transaction.isTransfer, includedInTotals: previous.billKey ? true : transaction.includedInTotals, billKey: previous.billKey, billOriginal: previous.billOriginal };
   return previousIndex < 0 ? 'added' : 'updated';
@@ -572,7 +565,12 @@ app.delete('/api/bills/rules/:id', wrap(async (req, res) => {
   await writeStore(data); res.status(204).end();
 }));
 app.get('/api/bills', wrap(async (req, res) => res.json(billInstances(await readStore(), req.query.month))));
-app.get('/api/push/public-key', (_req, res) => pushConfigured ? res.json({ key: process.env.VAPID_PUBLIC_KEY }) : res.status(503).json({ error: 'Configure as chaves VAPID no .env para ativar lembretes com o app fechado.' }));
+app.get('/api/push/public-key', (_req, res) => {
+  if (!pushConfigured) return res.status(503).json({ error: 'Configure as chaves VAPID no servidor para ativar lembretes com o app fechado.' });
+  const publicKey = Buffer.from(process.env.VAPID_PUBLIC_KEY.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+  if (publicKey.length !== 65 || publicKey[0] !== 4) return res.status(503).json({ error: 'A chave pública de notificações está inválida. Revise a configuração VAPID no servidor.' });
+  return res.json({ key: process.env.VAPID_PUBLIC_KEY });
+});
 app.post('/api/push/subscribe', wrap(async (req, res) => {
   if (!pushConfigured) return res.status(503).json({ error: 'Configure as chaves VAPID no .env para ativar notificações.' });
   const subscription = req.body?.subscription;
@@ -635,7 +633,7 @@ app.patch('/api/transactions/:id/category', wrap(async (req, res) => {
   if (transaction.billKey) return res.status(409).json({ error: 'A categoria desta saída vem da conta vinculada. Remova o vínculo para alterar a categoria.' });
   transaction.category = category;
   transaction.classificationOverride = true;
-  if (isIncomeCategory(category)) {
+  if (isIncomeCategory(category) && !transaction.manualClassification) {
     transaction.type = 'income'; transaction.isTransfer = false; transaction.includedInTotals = true;
   }
   await writeStore(data); res.json(transaction);
@@ -644,9 +642,25 @@ app.patch('/api/transactions/:id/included', wrap(async (req, res) => {
   if (typeof req.body?.included !== 'boolean') return res.status(400).json({ error: 'Informe se o gasto deve entrar nos totais.' });
   const data = await readStore(), transaction = data.transactions.find(row => row.id === req.params.id);
   if (!transaction) return res.status(404).json({ error: 'Lançamento não encontrado.' });
-  if (transaction.source !== 'open-finance' || transaction.type !== 'expense') return res.status(409).json({ error: 'A opção só se aplica às despesas importadas pelo Open Finance.' });
+  if (transaction.source !== 'open-finance' || transaction.status === 'PENDING') return res.status(409).json({ error: 'A correção manual só se aplica a lançamentos efetivados do Open Finance.' });
   if (transaction.billKey) return res.status(409).json({ error: 'Esta saída está vinculada a uma conta e já é contabilizada. Remova o vínculo para alterar isso.' });
   transaction.includedInTotals = req.body.included;
+  transaction.manualClassification = true;
+  await writeStore(data); res.json(transaction);
+}));
+app.patch('/api/transactions/:id/classification', wrap(async (req, res) => {
+  const classification = req.body?.classification;
+  if (!['income', 'expense', 'transfer', 'excluded'].includes(classification)) return res.status(400).json({ error: 'Selecione uma classificação válida.' });
+  const data = await readStore(), transaction = data.transactions.find(row => row.id === req.params.id);
+  if (!transaction) return res.status(404).json({ error: 'Lançamento não encontrado.' });
+  if (transaction.source !== 'open-finance' || transaction.status === 'PENDING') return res.status(409).json({ error: 'A correção manual só se aplica a lançamentos efetivados do Open Finance.' });
+  if (transaction.billKey) return res.status(409).json({ error: 'Remova o vínculo com a conta planejada antes de corrigir a classificação.' });
+  transaction.manualClassification = true;
+  transaction.isTransfer = classification === 'transfer';
+  transaction.type = classification === 'income' ? 'income' : classification === 'expense' ? 'expense' : classification === 'transfer' ? 'transfer' : transaction.type;
+  transaction.includedInTotals = classification !== 'excluded' && classification !== 'transfer';
+  if (classification === 'income' && !isIncomeCategory(transaction.category)) transaction.category = 'Outros';
+  if (classification === 'expense' && isIncomeCategory(transaction.category)) transaction.category = 'Outros';
   await writeStore(data); res.json(transaction);
 }));
 app.patch('/api/transactions/:id/bill', wrap(async (req, res) => {

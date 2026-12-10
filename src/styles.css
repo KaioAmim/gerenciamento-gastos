@@ -81,10 +81,15 @@ html[data-theme="dark"] .category-legend>button:hover,html[data-theme="dark"] .c
 .tx-category-stack .tx-bill-link{max-width:min(190px,100%)}
 .tx-category-stack .tx-bill-link select{max-width:160px}
 .tx-category-stack .bill-link-status,.tx-category-stack .tx-transfer-note{flex-basis:100%;margin-top:-2px}
+.tx-classification-editor{display:flex;align-items:center;gap:5px;min-width:0;margin-top:3px;color:var(--muted,#9096a7);font-size:8px}.tx-classification-editor select{min-width:0;max-width:100%;height:23px;padding:0 5px;border:1px solid var(--line,#eceef4);border-radius:6px;background:var(--panel,#fff);color:var(--ink,#262a3c);font-size:8px}.tx-classification-editor select:focus-visible{outline:2px solid #7068e866;outline-offset:1px}
+.tx-description .tx-excluded-note{color:#b07445;font-weight:700}
+.category-legend.is-scrollable{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 14px;overflow:visible;padding:2px 4px 7px;touch-action:auto;cursor:default}.category-legend.is-scrollable>button{flex:initial;width:100%;min-width:0;display:flex;align-items:center;justify-content:space-between;gap:7px;padding:3px 4px;border:0;border-radius:0;background:transparent}.category-legend.is-scrollable>button>span,.category-legend.is-scrollable>button>b{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.category-legend.is-scrollable>button>b{display:flex;align-items:center;gap:6px;background:transparent}
+html[data-theme="dark"] .tx-classification-editor select{background:#1b1e29;border-color:#323645;color:#dfe1eb}
 .income-category-detail-icon{background:color-mix(in srgb,#24a980 10%,var(--panel,#fff));color:#218a68}
 @media(min-width:1001px){.all-transactions .transaction-row{grid-template-columns:34px minmax(180px,1.4fr) minmax(270px,1.2fr) 62px 80px 42px}}
 @media(max-width:850px){.summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:560px){.summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.tx-category-stack{gap:4px}.tx-category-stack .tx-bill-link{max-width:150px}}
+@media(max-width:560px){.tx-classification-editor>span{display:none}.tx-classification-editor select{width:145px;max-width:100%;height:25px;font-size:9px}.category-legend.is-scrollable{display:flex;gap:14px;overflow-x:auto;overscroll-behavior-x:contain;touch-action:pan-x;scrollbar-width:none;cursor:grab}.category-legend.is-scrollable:active{cursor:grabbing}.category-legend.is-scrollable::-webkit-scrollbar{display:none}.category-legend.is-scrollable>button{flex:0 0 145px;width:auto}}
 .report-actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin:0 0 14px}
 .report-actions .button-outline,.report-actions .button-primary{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:40px;padding:0 15px}
 .category-detail-button>div:first-child>span,.category-detail-button>div:first-child>b{line-height:1.45}
