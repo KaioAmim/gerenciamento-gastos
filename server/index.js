@@ -715,13 +715,15 @@ app.get('/api/open-finance/items', wrap(async (_req, res) => {
   })); res.json(items);
 }));
 app.post('/api/open-finance/sync', wrap(async (_req, res) => {
-  const store = await readStore(); let added = 0, updated = 0, refreshRequested = false; const syncedAccounts = [], syncedInvestments = [], syncedLoans = [], unavailableLoanItems = [];
+  const store = await readStore(); let added = 0, updated = 0, refreshRequested = false; const syncedAccounts = [], syncedInvestments = [], syncedLoans = [], unavailableLoanItems = [], unavailableItems = new Set();
+  const isMissingItem = error => error?.status === 404 && /item\s+not\s+found/i.test(error.message || '');
   if (_req.body?.requestInstitutionSync !== false) {
     const now = Date.now(), minimumInterval = 60 * 60 * 1000;
     for (const item of store.items) {
       const lastRequestedAt = Date.parse(item.lastSyncRequestedAt || '');
       if (Number.isFinite(lastRequestedAt) && now - lastRequestedAt < minimumInterval) continue;
-      await pluggy(`/items/${encodeURIComponent(item.id)}`, { method: 'PATCH', body: JSON.stringify({}) });
+      try { await pluggy(`/items/${encodeURIComponent(item.id)}`, { method: 'PATCH', body: JSON.stringify({}) }); }
+      catch (error) { if (isMissingItem(error)) { unavailableItems.add(item.id); continue; } throw error; }
       item.lastSyncRequestedAt = new Date(now).toISOString();
       refreshRequested = true;
     }
@@ -732,6 +734,7 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
     return results;
   };
   for (const item of store.items) {
+    if (unavailableItems.has(item.id)) continue;
     const itemPath = `/items/${encodeURIComponent(item.id)}`;
     const [detailsResult, accountsResult, investmentsResult, loansResult] = await Promise.allSettled([
       pluggy(itemPath),
@@ -739,8 +742,9 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
       fetchAll(`/investments?itemId=${encodeURIComponent(item.id)}`),
       fetchAll(`/loans?itemId=${encodeURIComponent(item.id)}`)
     ]);
+    if (detailsResult.status === 'rejected' && isMissingItem(detailsResult.reason)) { unavailableItems.add(item.id); continue; }
     if (detailsResult.status === 'fulfilled') { const details = detailsResult.value; item.connector = details.connector?.name || details.connectorName || item.connector || 'Instituição conectada'; item.status = details.status || item.status || 'UPDATED'; item.updatedAt = details.updatedAt || new Date().toISOString(); }
-    if (accountsResult.status === 'rejected') throw accountsResult.reason;
+    if (accountsResult.status === 'rejected') { if (isMissingItem(accountsResult.reason)) { unavailableItems.add(item.id); continue; } throw accountsResult.reason; }
     const accounts = accountsResult.value;
     if (investmentsResult.status === 'fulfilled') syncedInvestments.push(...investmentsResult.value.map(asset => ({ id: asset.id, itemId: item.id, name: asset.name || asset.subtype || 'Investimento', type: asset.type || 'OTHER', subtype: asset.subtype || '', balance: Number(asset.balance ?? asset.amountWithdrawal ?? asset.amount) || 0, currencyCode: asset.currencyCode || 'BRL', date: asset.date || null, status: asset.status || null })));
     else if (![400, 403, 404].includes(investmentsResult.reason.status)) throw investmentsResult.reason;
@@ -770,12 +774,19 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
       else if (result === 'updated') updated++;
     }
   }
+  if (unavailableItems.size) {
+    store.items = store.items.filter(item => !unavailableItems.has(item.id));
+    // Keep previously synced balances and investment records for audit/history; only the broken connection is removed.
+    syncedAccounts.push(...store.financialAccounts.filter(account => unavailableItems.has(account.itemId)));
+    syncedInvestments.push(...store.investments.filter(investment => unavailableItems.has(investment.itemId)));
+    syncedLoans.push(...store.loans.filter(loan => unavailableItems.has(loan.itemId)));
+  }
   reconcileImportedTransfers(store);
   reconcileImportedExpenses(store);
   store.lastSyncAt = new Date().toISOString();
   store.financialAccounts = syncedAccounts; store.investments = syncedInvestments; store.loans = syncedLoans; store.assetsUpdatedAt = new Date().toISOString();
   await registerExternalIds(store.transactions);
-  await writeStore(store); res.json({ added, updated, refreshRequested, syncedAt: store.lastSyncAt, assetsUpdatedAt: store.assetsUpdatedAt, unavailableLoanItems });
+  await writeStore(store); res.json({ added, updated, refreshRequested, syncedAt: store.lastSyncAt, assetsUpdatedAt: store.assetsUpdatedAt, unavailableLoanItems, unavailableItemCount: unavailableItems.size });
 }));
 app.delete('/api/open-finance/items/:id', wrap(async (req, res) => {
   const store = await readStore(); const id = req.params.id;
