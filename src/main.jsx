@@ -11,6 +11,16 @@ import './styles.css';
 const appLogo = '/icon-192.png';
 const PluggyConnect = React.lazy(() => import('react-pluggy-connect').then(module => ({ default: module.PluggyConnect })));
 const API = '/api';
+const API_SNAPSHOT_TTL_MS = 10_000;
+const apiSnapshotCache = new Map();
+const apiSnapshotPending = new Map();
+const apiSnapshotVersions = new Map();
+const clearApiSnapshots = userId => {
+ if (!userId) return;
+ apiSnapshotVersions.set(userId, (apiSnapshotVersions.get(userId) || 0) + 1);
+ for (const key of apiSnapshotCache.keys()) if (key.startsWith(`${userId}:`)) apiSnapshotCache.delete(key);
+};
+const responseFromSnapshot = snapshot => new Response(snapshot.body, { status: snapshot.status, statusText: snapshot.statusText, headers: snapshot.headers });
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || '';
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
 const supabase = supabaseUrl && supabaseAnonKey ? createClient(supabaseUrl, supabaseAnonKey, { auth: { autoRefreshToken: true, persistSession: true, detectSessionInUrl: true } }) : null;
@@ -43,7 +53,36 @@ async function apiFetch(input, init = {}) {
  const { data: { session } } = await supabase.auth.getSession();
  const headers = new Headers(init.headers || {});
  if (session?.access_token) headers.set('Authorization', `Bearer ${session.access_token}`);
- return fetch(input, { ...init, headers });
+ const method = String(init.method || 'GET').toUpperCase();
+ const userId = session?.user?.id;
+ const url = new URL(typeof input === 'string' ? input : input.url, location.origin);
+ const cacheable = method === 'GET' && userId && ['/api/bootstrap', '/api/month-data'].includes(url.pathname);
+ const cacheKey = cacheable ? `${userId}:${url.pathname}${url.search}` : '';
+ if (cacheable) {
+  const cached = apiSnapshotCache.get(cacheKey);
+  if (cached?.expiresAt > Date.now()) return responseFromSnapshot(cached);
+  if (cached) apiSnapshotCache.delete(cacheKey);
+  const version = apiSnapshotVersions.get(userId) || 0;
+  const pendingKey = `${cacheKey}:${version}`;
+  const pending = apiSnapshotPending.get(pendingKey);
+  if (pending) return responseFromSnapshot(await pending);
+  const request = fetch(input, { ...init, headers }).then(async response => {
+   const snapshot = { body: await response.clone().text(), status: response.status, statusText: response.statusText, headers: [...response.headers] };
+   if (response.ok && (apiSnapshotVersions.get(userId) || 0) === version) {
+    apiSnapshotCache.set(cacheKey, { ...snapshot, expiresAt: Date.now() + API_SNAPSHOT_TTL_MS });
+    if (apiSnapshotCache.size > 100) {
+     for (const [key, value] of apiSnapshotCache) if (value.expiresAt <= Date.now()) apiSnapshotCache.delete(key);
+     while (apiSnapshotCache.size > 100) apiSnapshotCache.delete(apiSnapshotCache.keys().next().value);
+    }
+   }
+   return snapshot;
+  }).finally(() => apiSnapshotPending.delete(pendingKey));
+  apiSnapshotPending.set(pendingKey, request);
+  return responseFromSnapshot(await request);
+ }
+ const response = await fetch(input, { ...init, headers });
+ if (method !== 'GET' && response.ok) clearApiSnapshots(userId);
+ return response;
 }
 const nav = [{ id: 'home', label: 'Visão geral', icon: LayoutDashboard }, { id: 'transactions', label: 'Extrato', icon: Activity }, { id: 'cards', label: 'Cartões e faturas', icon: CreditCard }, { id: 'assets', label: 'Investimentos', icon: TrendingUp }, { id: 'goals', label: 'Metas', icon: Goal }];
 const toolsNav = [{ id: 'bills', label: 'Calendário de contas', icon: CalendarRange }, { id: 'bill-review', label: 'Para revisar', icon: CircleAlert }, { id: 'budgets', label: 'Orçamentos', icon: Gauge }, { id: 'insights', label: 'Análises', icon: FileChartColumnIncreasing }, { id: 'reports', label: 'Relatórios', icon: FileChartColumnIncreasing }];
@@ -102,7 +141,7 @@ function App() {
  useEffect(()=>{if(toolsNav.some(item=>item.id===page))setShowMoreNav(true)},[page]);
  useEffect(()=>{refreshMonthData(month)},[month]);
  useEffect(()=>{let active=true;try{if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{})}catch{}if(!supabase){setAuthError('Configure VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY no arquivo .env e reinicie o app.');setAuthChecked(true);return}const {data:{subscription}}=supabase.auth.onAuthStateChange((event,session)=>{if(!active)return;if(event==='PASSWORD_RECOVERY'){setAuthMode('reset');setAuthForm({email:session?.user?.email||'',password:''});setConfirmPassword('');setAuthError('');setAuthMessage('')}setAuthUser(session?.user?{id:session.user.id,email:session.user.email}:null);setAuthChecked(true)});supabase.auth.getSession().then(async({data,error})=>{if(!active)return;if(error){setAuthError(localizeAuthError(error,'Não foi possível carregar sua sessão. Entre novamente.'));setAuthChecked(true);return}const session=data.session;setAuthUser(session?.user?{id:session.user.id,email:session.user.email}:null);setAuthChecked(true);if(session){await refresh();await refreshMonthData(month)}}).catch(()=>{if(active){setAuthError('Não foi possível conectar ao Supabase. Confira as variáveis no .env.');setAuthChecked(true)}});return()=>{active=false;subscription.unsubscribe()}},[]);
- useEffect(()=>{if(!authUser||!supabase)return;let refreshTimer;const channel=supabase.channel(`finora-sync-${authUser.id}`).on('postgres_changes',{event:'*',schema:'public',table:'finora_user_data',filter:`user_id=eq.${authUser.id}`},()=>{clearTimeout(refreshTimer);refreshTimer=setTimeout(()=>{refresh();refreshMonthData(month)},350)}).subscribe();return()=>{clearTimeout(refreshTimer);supabase.removeChannel(channel)}},[authUser?.id,month]);
+ useEffect(()=>{if(!authUser||!supabase)return;let refreshTimer;const channel=supabase.channel(`finora-sync-${authUser.id}`).on('postgres_changes',{event:'*',schema:'public',table:'finora_user_data',filter:`user_id=eq.${authUser.id}`},()=>{clearApiSnapshots(authUser.id);clearTimeout(refreshTimer);refreshTimer=setTimeout(()=>{refresh();refreshMonthData(month)},350)}).subscribe();return()=>{clearTimeout(refreshTimer);supabase.removeChannel(channel)}},[authUser?.id,month]);
  const dated=useMemo(()=>transactions.filter(t=>countsInTotals(t)&&t.source!=='scheduled'&&t.status!=='PENDING'&&t.date?.startsWith(month)&&(!selectedBankFilter||assets.accounts.some(account=>account.id===t.account&&bankNameForAccount(account)===selectedBankFilter))),[transactions,month,selectedBankFilter,assets.accounts]);
  const flowRows=useMemo(()=>{const actual=transactions.filter(t=>t.source!=='scheduled'&&countsInTotals(t)&&t.status!=='PENDING');return selectedBankFilter?actual.filter(t=>assets.accounts.some(account=>account.id===t.account&&bankNameForAccount(account)===selectedBankFilter)):actual},[transactions,selectedBankFilter,assets.accounts]);
  const statementDated=useMemo(()=>transactions.filter(t=>t.source==='open-finance'&&t.date?.startsWith(month)&&(!selectedBankFilter||assets.accounts.some(account=>account.id===t.account&&bankNameForAccount(account)===selectedBankFilter))).sort((a,b)=>b.date.localeCompare(a.date)||String(b.id).localeCompare(String(a.id))),[transactions,month,selectedBankFilter,assets.accounts]);
@@ -182,7 +221,7 @@ function App() {
  const requestPasswordReset=async e=>{e.preventDefault();setAuthBusy(true);setAuthError('');setAuthMessage('');try{if(!supabase)throw new Error('A recuperação de senha está indisponível sem a configuração do Supabase.');const email=authForm.email.trim();const {error}=await supabase.auth.resetPasswordForEmail(email,{redirectTo:location.origin});if(error)throw error;setAuthMessage('Se houver uma conta para esse e-mail, enviaremos um link para redefinir a senha. Confira também a pasta de spam.')}catch(error){setAuthError(localizeAuthError(error,'Não foi possível solicitar o e-mail de recuperação. Aguarde e tente novamente.'))}finally{setAuthBusy(false)}};
  const updatePassword=async e=>{e.preventDefault();setAuthError('');setAuthMessage('');if(authForm.password.length<10){setAuthError('A nova senha deve ter pelo menos 10 caracteres.');return}if(authForm.password!==confirmPassword){setAuthError('As senhas não coincidem.');return}setAuthBusy(true);try{const {error}=await supabase.auth.updateUser({password:authForm.password});if(error)throw error;const email=authUser?.email||authForm.email;setAuthMode('login');setAuthForm({email,password:''});setConfirmPassword('');setAuthMessage('Senha redefinida. Entre com sua nova senha.');const {error:signOutError}=await supabase.auth.signOut({scope:'local'});setAuthUser(null);if(signOutError)setAuthError('Senha alterada, mas não foi possível encerrar a sessão atual. Saia da conta antes de entrar novamente.')}catch(error){setAuthError(localizeAuthError(error,'Não foi possível redefinir a senha. Solicite um novo link e tente novamente.'))}finally{setAuthBusy(false)}};
  const resendConfirmation=async()=>{if(!supabase||!confirmationEmail)return;setResendBusy(true);setAuthError('');try{const {error}=await supabase.auth.resend({type:'signup',email:confirmationEmail,options:{emailRedirectTo:location.origin}});if(error)throw error;setAuthMessage(`Novo link de confirmação enviado para ${confirmationEmail}.`)}catch(error){setAuthError(localizeAuthError(error,'Não foi possível reenviar o e-mail. Aguarde e tente novamente.'))}finally{setResendBusy(false)}};
- const logout=async()=>{await supabase?.auth.signOut();setAuthUser(null);setTransactions([]);setAccounts([]);setGoals([]);setAssets({accounts:[],investments:[],loans:[],updatedAt:null});setBills([]);setBillRules([]);setBudgets({});setDuplicates([]);setCategoryRules([]);setNotice('')};
+ const logout=async()=>{clearApiSnapshots(authUser?.id);await supabase?.auth.signOut();setAuthUser(null);setTransactions([]);setAccounts([]);setGoals([]);setAssets({accounts:[],investments:[],loans:[],updatedAt:null});setBills([]);setBillRules([]);setBudgets({});setDuplicates([]);setCategoryRules([]);setNotice('')};
  if(!authChecked)return <div className="auth-loading"><img src={appLogo} alt="Finora"/><span>Conectando à sua conta…</span></div>;
  if(!authUser||authMode==='reset')return <AuthGate mode={authMode} setMode={mode=>{setAuthMode(mode);setAuthError('');setAuthMessage('');setConfirmationEmail('');setConfirmPassword('')}} form={authForm} setForm={setAuthForm} onSubmit={authMode==='forgot'?requestPasswordReset:authMode==='reset'?updatePassword:authenticate} busy={authBusy} error={authError} message={authMessage} lockoutUntil={authLockoutUntil} confirmationEmail={confirmationEmail} onResend={resendConfirmation} resendBusy={resendBusy} confirmPassword={confirmPassword} setConfirmPassword={setConfirmPassword} recoveryUser={authUser}/>;
  return <div className="app-shell">
