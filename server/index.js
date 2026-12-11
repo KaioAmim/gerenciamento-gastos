@@ -23,6 +23,9 @@ const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const supabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
 const supabaseAdmin = supabaseConfigured && supabaseServiceKey ? createClient(supabaseUrl, supabaseServiceKey, { auth: { autoRefreshToken: false, persistSession: false } }) : null;
 const authSessionCache = new Map();
+const storeReadCache = new Map();
+const STORE_READ_CACHE_TTL_MS = 1_500;
+const STORE_READ_CACHE_MAX_USERS = 300;
 const loginAttemptStates = new Map();
 const loginUnlockTokens = new Map();
 app.use(helmet({ contentSecurityPolicy: false }));
@@ -65,11 +68,35 @@ async function readStore() {
   if (error) { const failure = new Error(error.message); failure.status = 503; throw failure; }
   return normalizeStore(data?.data || {});
 }
+async function readStoreCached() {
+  const context = requestContext.getStore();
+  if (!context?.userId) throw new Error('Sessão Supabase ausente.');
+  const now = Date.now();
+  const cached = storeReadCache.get(context.userId);
+  if (cached?.data && cached.expiresAt > now) return structuredClone(cached.data);
+  if (cached?.pending) return structuredClone(await cached.pending);
+
+  const entry = { expiresAt: 0, data: null, pending: null };
+  entry.pending = readStore().then(data => {
+    entry.data = data;
+    entry.expiresAt = Date.now() + STORE_READ_CACHE_TTL_MS;
+    return data;
+  }).finally(() => { entry.pending = null; });
+  storeReadCache.set(context.userId, entry);
+  if (storeReadCache.size > STORE_READ_CACHE_MAX_USERS) {
+    for (const [userId, value] of storeReadCache) {
+      if (!value.pending && value.expiresAt <= Date.now()) storeReadCache.delete(userId);
+    }
+    while (storeReadCache.size > STORE_READ_CACHE_MAX_USERS) storeReadCache.delete(storeReadCache.keys().next().value);
+  }
+  return structuredClone(await entry.pending);
+}
 async function writeStore(data) {
   const context = requestContext.getStore();
   if (!context?.userId || !context.supabase) throw new Error('Sessão Supabase ausente.');
   const { error } = await context.supabase.from('finora_user_data').upsert({ user_id: context.userId, data, updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
   if (error) { const failure = new Error(error.message); failure.status = 503; throw failure; }
+  storeReadCache.delete(context.userId);
 }
 async function registerExternalIds(transactions) {
   const context = requestContext.getStore();
@@ -224,7 +251,7 @@ function reconcileImportedTransfers(data) {
   }
   return changed;
 }
-function upsertPluggyTransaction(data, item, row, email) {
+function upsertPluggyTransaction(data, item, row, email, transactionIndex) {
   const externalId = String(row.id || '');
   if (!externalId) return 'ignored';
   const transactionDate = String(row.date || '');
@@ -235,7 +262,7 @@ function upsertPluggyTransaction(data, item, row, email) {
   const description = String(row.description || row.merchant?.name || 'Transação bancária').slice(0, 100);
   const direction = String(row.type || '').toUpperCase();
   const type = direction === 'DEBIT' ? 'expense' : direction === 'CREDIT' ? 'income' : rawAmount < 0 ? 'expense' : 'income';
-  const previousIndex = data.transactions.findIndex(transaction => transaction.source === 'open-finance' && (transaction.external_id || transaction.id?.replace(/^of-/, '')) === externalId);
+  const previousIndex = transactionIndex?.get(externalId) ?? data.transactions.findIndex(transaction => transaction.source === 'open-finance' && (transaction.external_id || transaction.id?.replace(/^of-/, '')) === externalId);
   const previous = previousIndex >= 0 ? data.transactions[previousIndex] : null;
   const transferDetails = [row.category, row.description, row.descriptionRaw, row.operationType, row.paymentData?.reason, row.paymentData?.payer?.name, row.paymentData?.receiver?.name, row.counterparty?.name].filter(Boolean).join(' ');
   const ownerEmail = String(email || '').toLowerCase();
@@ -252,7 +279,7 @@ function upsertPluggyTransaction(data, item, row, email) {
   const manualClassification = previous?.manualClassification === true;
   const preserveClassification = previous?.classificationOverride === true || manualClassification;
   const transaction = { id, external_id: externalId, description, amount, date, category: preserveClassification ? previous.category : category, type: preserveClassification ? previous.type : isTransfer ? 'transfer' : type, isTransfer: preserveClassification ? previous.isTransfer === true : isTransfer, includedInTotals: preserveClassification ? previous.includedInTotals : type !== 'expense' || previous?.includedInTotals === true, classificationOverride: previous?.classificationOverride === true || classifyAsIncome, manualClassification, status: row.status || 'POSTED', source: 'open-finance', account: row.accountId || null, itemId: item.id };
-  if (previousIndex < 0) data.transactions.push(transaction);
+  if (previousIndex < 0) { data.transactions.push(transaction); transactionIndex?.set(externalId, data.transactions.length - 1); }
   else data.transactions[previousIndex] = { ...previous, ...transaction, category: previous.billKey ? previous.category : transaction.category, type: previous.billKey ? 'expense' : transaction.type, isTransfer: previous.billKey ? false : transaction.isTransfer, includedInTotals: previous.billKey ? true : transaction.includedInTotals, billKey: previous.billKey, billOriginal: previous.billOriginal };
   return previousIndex < 0 ? 'added' : 'updated';
 }
@@ -460,7 +487,7 @@ app.use('/api', async (req, res, next) => {
   } catch { return res.status(401).json({ error: 'Não foi possível validar sua sessão Supabase.' }); }
 });
 app.get('/api/bootstrap', wrap(async (_req, res) => {
-  const data = await readStore(), manual = data.transactions.filter(tx => tx.source === 'manual'), imported = data.transactions.filter(tx => tx.source === 'open-finance'), duplicates = [];
+  const data = await readStoreCached(), manual = data.transactions.filter(tx => tx.source === 'manual'), imported = data.transactions.filter(tx => tx.source === 'open-finance'), duplicates = [];
   for (const local of manual) for (const bank of imported) {
     if (local.type !== bank.type || Math.abs(Number(local.amount) - Number(bank.amount)) > 0.01) continue;
     const days = Math.abs(daysBetween(local.date, bank.date)); if (days > 3) continue;
@@ -477,7 +504,7 @@ app.get('/api/transactions', wrap(async (_req, res) => {
   if (transfersChanged || billsChanged) await writeStore(data);
   res.json(data.transactions);
 }));
-app.get('/api/categories/rules', wrap(async (_req, res) => res.json((await readStore()).categoryRules)));
+app.get('/api/categories/rules', wrap(async (_req, res) => res.json((await readStoreCached()).categoryRules)));
 app.post('/api/categories/rules', wrap(async (req, res) => {
   const merchant = String(req.body?.merchant || '').trim(), category = normalizeCategory(req.body?.category);
   if (merchant.length < 2 || merchant.length > 80 || !CATEGORIES.includes(category) || isIncomeCategory(category)) return res.status(400).json({ error: 'Informe um estabelecimento e uma categoria válidos.' });
@@ -499,8 +526,8 @@ app.get('/api/reconciliation/duplicates', wrap(async (_req, res) => {
   }
   res.json(pairs);
 }));
-app.get('/api/open-finance/assets', wrap(async (_req, res) => { const data = await readStore(); res.json({ accounts: data.financialAccounts, investments: data.investments, loans: data.loans, updatedAt: data.assetsUpdatedAt }); }));
-app.get('/api/goals', wrap(async (_req, res) => res.json((await readStore()).goals || [])));
+app.get('/api/open-finance/assets', wrap(async (_req, res) => { const data = await readStoreCached(); res.json({ accounts: data.financialAccounts, investments: data.investments, loans: data.loans, updatedAt: data.assetsUpdatedAt }); }));
+app.get('/api/goals', wrap(async (_req, res) => res.json((await readStoreCached()).goals || [])));
 app.post('/api/goals', wrap(async (req, res) => {
   const { name, target } = req.body || {};
   if (!String(name || '').trim() || !Number.isFinite(Number(target)) || Number(target) <= 0) return res.status(400).json({ error: 'Informe o nome e um valor de meta positivo.' });
@@ -525,7 +552,7 @@ app.delete('/api/goals/:id', wrap(async (req, res) => {
   if (!goals.some(goal => goal.id === req.params.id)) return res.status(404).json({ error: 'Meta não encontrada.' });
   data.goals = goals.filter(goal => goal.id !== req.params.id); await writeStore(data); res.status(204).end();
 }));
-app.get('/api/budgets/:month', wrap(async (req, res) => res.json((await readStore()).budgets[req.params.month] || {})));
+app.get('/api/budgets/:month', wrap(async (req, res) => res.json((await readStoreCached()).budgets[req.params.month] || {})));
 app.put('/api/budgets/:month/:category', wrap(async (req, res) => {
   const { month, category } = req.params, amount = Number(req.body?.amount);
   if (!/^\d{4}-\d{2}$/.test(month) || !/^[\p{L}0-9 _-]{1,40}$/u.test(category) || !Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'Informe uma categoria e um limite mensal válido.' });
@@ -536,7 +563,7 @@ app.delete('/api/budgets/:month/:category', wrap(async (req, res) => {
   if (data.budgets[month]) { delete data.budgets[month][category]; if (!Object.keys(data.budgets[month]).length) delete data.budgets[month]; }
   await writeStore(data); res.status(204).end();
 }));
-app.get('/api/bills/rules', wrap(async (_req, res) => res.json((await readStore()).billRules)));
+app.get('/api/bills/rules', wrap(async (_req, res) => res.json((await readStoreCached()).billRules)));
 app.post('/api/bills/rules', wrap(async (req, res) => {
   const { description, amount, category, day, startDate, frequency, installmentsTotal } = req.body || {};
   const [year, month, date] = String(startDate || '').split('-').map(Number);
@@ -564,7 +591,13 @@ app.delete('/api/bills/rules/:id', wrap(async (req, res) => {
   data.billRules = data.billRules.filter(entry => entry.id !== id); data.notificationLog = Object.fromEntries(Object.entries(data.notificationLog).filter(([key]) => !key.includes(`:${id}:`)));
   await writeStore(data); res.status(204).end();
 }));
-app.get('/api/bills', wrap(async (req, res) => res.json(billInstances(await readStore(), req.query.month))));
+app.get('/api/bills', wrap(async (req, res) => res.json(billInstances(await readStoreCached(), req.query.month))));
+app.get('/api/month-data', wrap(async (req, res) => {
+  const month = String(req.query.month || '');
+  if (!/^\d{4}-\d{2}$/.test(month)) return res.status(400).json({ error: 'Informe um mês válido.' });
+  const data = await readStoreCached();
+  res.json({ bills: billInstances(data, month), billRules: data.billRules, budgets: data.budgets[month] || {} });
+}));
 app.get('/api/push/public-key', (_req, res) => {
   if (!pushConfigured) return res.status(503).json({ error: 'Configure as chaves VAPID no servidor para ativar lembretes com o app fechado.' });
   const publicKey = Buffer.from(process.env.VAPID_PUBLIC_KEY.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
@@ -740,7 +773,12 @@ app.get('/api/open-finance/items', wrap(async (_req, res) => {
 }));
 app.post('/api/open-finance/sync', wrap(async (_req, res) => {
   const store = await readStore(); let added = 0, updated = 0, refreshRequested = false; const syncedAccounts = [], syncedInvestments = [], syncedLoans = [], unavailableLoanItems = [], unavailableItems = new Set();
+  const transactionIndex = new Map();
+  store.transactions.forEach((transaction, index) => {
+    if (transaction.source === 'open-finance') transactionIndex.set(transaction.external_id || transaction.id?.replace(/^of-/, ''), index);
+  });
   const isMissingItem = error => /item\s+not\s+found/i.test(error?.message || '');
+  const institutionRefreshItems = new Set();
   if (_req.body?.requestInstitutionSync !== false) {
     const now = Date.now(), minimumInterval = 60 * 60 * 1000;
     for (const item of store.items) {
@@ -749,6 +787,7 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
       try { await pluggy(`/items/${encodeURIComponent(item.id)}`, { method: 'PATCH', body: JSON.stringify({}) }); }
       catch (error) { if (isMissingItem(error)) { unavailableItems.add(item.id); continue; } throw error; }
       item.lastSyncRequestedAt = new Date(now).toISOString();
+      institutionRefreshItems.add(item.id);
       refreshRequested = true;
     }
   }
@@ -776,13 +815,15 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
     if (loansResult.status === 'fulfilled') syncedLoans.push(...loansResult.value.map(loan => ({ id: loan.id, itemId: item.id, name: loan.productName || loan.kind || 'Crédito contratado', kind: loan.kind || 'LOAN', balance: loan.payments?.contractOutstandingBalance == null ? null : Number(loan.payments.contractOutstandingBalance), contractAmount: Number(loan.contractAmount) || 0, currencyCode: loan.currencyCode || 'BRL', remainingInstallments: Number(loan.installments?.contractRemainingNumber) || 0, updatedAt: loan.date || null })));
     else if (isMissingItem(loansResult.reason)) { unavailableItems.add(item.id); continue; }
     else if ([400, 403, 404].includes(loansResult.reason.status)) unavailableLoanItems.push(item.id); else throw loansResult.reason;
-    const realtimeBalances = await Promise.all(accounts.map(async account => {
+    const requestRealtimeBalances = _req.body?.requestRealtimeBalances === true && !institutionRefreshItems.has(item.id);
+    const realtimeBalances = requestRealtimeBalances ? await Promise.all(accounts.map(async account => {
       try { return await pluggy(`/accounts/${encodeURIComponent(account.id)}/balance`); } catch { return null; }
-    }));
+    })) : [];
     accounts.forEach((account, index) => {
-      const liveBalance = realtimeBalances[index]?.balance;
+      const realtimeBalance = realtimeBalances[index];
+      const liveBalance = realtimeBalance?.balance;
       const balance = liveBalance != null && Number.isFinite(Number(liveBalance)) ? Number(liveBalance) : account.balance == null || !Number.isFinite(Number(account.balance)) ? null : Number(account.balance);
-      syncedAccounts.push({ id: account.id, itemId: item.id, connector: accountInstitution(account, item.connector || 'Instituição conectada'), provider: item.connector || null, name: account.name || account.marketingName || 'Conta', type: account.type, subtype: account.subtype, number: String(account.number || '').slice(-4), balance, currencyCode: realtimeBalances[index]?.currencyCode || account.currencyCode || 'BRL', creditData: account.creditData ? { brand: account.creditData.brand, availableCreditLimit: account.creditData.availableCreditLimit, creditLimit: account.creditData.creditLimit, balanceDueDate: account.creditData.balanceDueDate, minimumPayment: account.creditData.minimumPayment, status: account.creditData.status } : null, bankData: account.bankData ? { closingBalance: realtimeBalances[index]?.closingBalance ?? account.bankData.closingBalance, automaticallyInvestedBalance: realtimeBalances[index]?.automaticallyInvestedBalance ?? account.bankData.automaticallyInvestedBalance, overdraftUsedLimit: account.bankData.overdraftUsedLimit } : null });
+      syncedAccounts.push({ id: account.id, itemId: item.id, connector: accountInstitution(account, item.connector || 'Instituição conectada'), provider: item.connector || null, name: account.name || account.marketingName || 'Conta', type: account.type, subtype: account.subtype, number: String(account.number || '').slice(-4), balance, currencyCode: realtimeBalance?.currencyCode || account.currencyCode || 'BRL', creditData: account.creditData ? { brand: account.creditData.brand, availableCreditLimit: account.creditData.availableCreditLimit, creditLimit: account.creditData.creditLimit, balanceDueDate: account.creditData.balanceDueDate, minimumPayment: account.creditData.minimumPayment, status: account.creditData.status } : null, bankData: account.bankData ? { closingBalance: realtimeBalance?.closingBalance ?? account.bankData.closingBalance, automaticallyInvestedBalance: realtimeBalance?.automaticallyInvestedBalance ?? account.bankData.automaticallyInvestedBalance, overdraftUsedLimit: account.bankData.overdraftUsedLimit } : null });
     });
     let transactionPages;
     try {
@@ -798,7 +839,7 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
       }));
     } catch (error) { if (isMissingItem(error)) { unavailableItems.add(item.id); continue; } throw error; }
     for (const rows of transactionPages) for (const row of rows) {
-      const result = upsertPluggyTransaction(store, item, row, requestContext.getStore()?.email);
+      const result = upsertPluggyTransaction(store, item, row, requestContext.getStore()?.email, transactionIndex);
       if (result === 'added') added++;
       else if (result === 'updated') updated++;
     }
