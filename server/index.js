@@ -108,9 +108,15 @@ async function registerExternalIds(transactions) {
   }
 }
 let apiKeyCache = { value: '', expires: 0 };
-function localizePluggyError(message) {
+function localizePluggyError(message, codeDescription = '') {
   const source = String(message || '').trim();
   const normalized = source.toLowerCase();
+  const code = String(codeDescription || '').toUpperCase();
+  if (['ITEM_ALREADY_UPDATING', 'ITEM_IS_ALREADY_UPDATING'].includes(code)) return 'O banco já está sincronizando. Aguarde a conclusão para solicitar outra atualização.';
+  if (code === 'CLIENT_IS_UPDATING_BEFORE_ALLOWED_FREQUENCY') return 'O banco foi atualizado recentemente e ainda não permite uma nova sincronização. Os dados disponíveis foram carregados.';
+  if (code === 'ITEM_CREATION_LIMIT_EXCEEDED') return 'O limite de conexões bancárias desta aplicação foi atingido. Entre em contato com o suporte do Finora.';
+  if (code === 'LAST_EXECUTION_HAD_LOGIN_ERROR') return 'A última sincronização falhou ao entrar na instituição. Reconecte o banco e confirme seus dados de acesso.';
+  if (code === 'CLIENT_HAS_ITEM_UPDATES_DISABLED') return 'A instituição não permite atualizar esta conexão pelo aplicativo no momento. Tente novamente mais tarde.';
   if (/item\s+not\s+found/i.test(source)) return 'A conexão bancária não foi encontrada pela instituição. Reconecte o banco para continuar.';
   if (/item.*(?:can(?:not|'t)|cant)\s+be\s+updated/i.test(source)) return 'A conexão com este banco não pode ser atualizada no momento. Reconecte a instituição ou tente novamente mais tarde.';
   if (/invalid credentials|unauthori[sz]ed|authentication failed|invalid client/i.test(normalized)) return 'Não foi possível autenticar com a instituição financeira. Verifique a conexão e tente novamente.';
@@ -126,12 +132,12 @@ async function pluggy(pathname, options = {}) {
   if (!apiKeyCache.value || apiKeyCache.expires < Date.now()) {
     const auth = await fetch('https://api.pluggy.ai/auth', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clientId: process.env.PLUGGY_CLIENT_ID, clientSecret: process.env.PLUGGY_CLIENT_SECRET }) });
     const result = await auth.json();
-    if (!auth.ok) { const error = new Error(localizePluggyError(result.message || 'Falha ao autenticar com a Pluggy.')); error.status = auth.status; throw error; }
+    if (!auth.ok) { const error = new Error(localizePluggyError(result.message || 'Falha ao autenticar com a Pluggy.', result.codeDescription)); error.status = auth.status; error.codeDescription = result.codeDescription; throw error; }
     apiKeyCache = { value: result.apiKey, expires: Date.now() + 100 * 60 * 1000 };
   }
   const response = await fetch(`https://api.pluggy.ai${pathname}`, { ...options, headers: { 'X-API-KEY': apiKeyCache.value, 'Content-Type': 'application/json', ...(options.headers || {}) } });
   const body = response.status === 204 ? null : await response.json().catch(() => ({}));
-  if (!response.ok) { const error = new Error(localizePluggyError(body.message || 'A Pluggy não conseguiu concluir a solicitação.')); error.status = response.status; throw error; }
+  if (!response.ok) { const error = new Error(localizePluggyError(body.message || 'A Pluggy não conseguiu concluir a solicitação.', body.codeDescription)); error.status = response.status; error.codeDescription = body.codeDescription; throw error; }
   return body;
 }
 const wrap = fn => (req, res) => Promise.resolve(fn(req, res)).catch(error => res.status(error.status || 500).json({ error: error.message || 'Erro interno.' }));
@@ -772,7 +778,7 @@ app.get('/api/open-finance/items', wrap(async (_req, res) => {
   })); res.json(items);
 }));
 app.post('/api/open-finance/sync', wrap(async (_req, res) => {
-  const store = await readStore(); let added = 0, updated = 0, refreshRequested = false; const syncedAccounts = [], syncedInvestments = [], syncedLoans = [], unavailableLoanItems = [], unavailableItems = new Set();
+  const store = await readStore(); let added = 0, updated = 0, refreshRequested = false, refreshPending = false; const syncedAccounts = [], syncedInvestments = [], syncedLoans = [], unavailableLoanItems = [], unavailableItems = new Set();
   const transactionIndex = new Map();
   store.transactions.forEach((transaction, index) => {
     if (transaction.source === 'open-finance') transactionIndex.set(transaction.external_id || transaction.id?.replace(/^of-/, ''), index);
@@ -785,7 +791,16 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
       const lastRequestedAt = Date.parse(item.lastSyncRequestedAt || '');
       if (Number.isFinite(lastRequestedAt) && now - lastRequestedAt < minimumInterval) continue;
       try { await pluggy(`/items/${encodeURIComponent(item.id)}`, { method: 'PATCH', body: JSON.stringify({}) }); }
-      catch (error) { if (isMissingItem(error)) { unavailableItems.add(item.id); continue; } throw error; }
+      catch (error) {
+        if (isMissingItem(error)) { unavailableItems.add(item.id); continue; }
+        if (['ITEM_ALREADY_UPDATING', 'ITEM_IS_ALREADY_UPDATING', 'CLIENT_IS_UPDATING_BEFORE_ALLOWED_FREQUENCY'].includes(error.codeDescription)) {
+          institutionRefreshItems.add(item.id);
+          item.lastSyncRequestedAt = new Date(now).toISOString();
+          refreshPending = true;
+          continue;
+        }
+        throw error;
+      }
       item.lastSyncRequestedAt = new Date(now).toISOString();
       institutionRefreshItems.add(item.id);
       refreshRequested = true;
@@ -796,6 +811,10 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
     for (let page = 1; page <= 100; page++) { url.searchParams.set('page', String(page)); const response = await pluggy(`${url.pathname}${url.search}`), rows = Array.isArray(response) ? response : response.results || []; results.push(...rows); if (page >= Number(response.totalPages || 1) || !rows.length) break; }
     return results;
   };
+  const defaultTransactionFrom = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+  const previousSyncFrom = Date.parse(store.lastSyncAt || '') - 7 * 24 * 60 * 60 * 1000;
+  const transactionFrom = new Date(Math.min(defaultTransactionFrom.getTime(), Number.isFinite(previousSyncFrom) ? previousSyncFrom : defaultTransactionFrom.getTime())).toISOString().slice(0, 10);
+  const previouslySyncedAccountIds = new Set(store.financialAccounts.map(account => account.id));
   for (const item of store.items) {
     if (unavailableItems.has(item.id)) continue;
     const itemPath = `/items/${encodeURIComponent(item.id)}`;
@@ -830,7 +849,10 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
       transactionPages = await Promise.all(accounts.map(async account => {
         const rows = []; let cursor = '';
         for (let page = 0; page < 20; page++) {
-          const response = await pluggy(`/v2/transactions?accountId=${encodeURIComponent(account.id)}${cursor ? `&after=${encodeURIComponent(cursor)}` : ''}`);
+          const query = new URLSearchParams({ accountId: account.id });
+          if (previouslySyncedAccountIds.has(account.id)) query.set('dateFrom', transactionFrom);
+          if (cursor) query.set('after', cursor);
+          const response = await pluggy(`/v2/transactions?${query}`);
           rows.push(...(response.results || []));
           if (!response.next) break;
           const next = new URL(response.next, 'https://api.pluggy.ai'); cursor = new URLSearchParams(next.search).get('after') || '';
@@ -860,7 +882,7 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
   store.lastSyncAt = new Date().toISOString();
   store.financialAccounts = syncedAccounts; store.investments = syncedInvestments; store.loans = syncedLoans; store.assetsUpdatedAt = new Date().toISOString();
   await registerExternalIds(store.transactions);
-  await writeStore(store); res.json({ added, updated, refreshRequested, syncedAt: store.lastSyncAt, assetsUpdatedAt: store.assetsUpdatedAt, unavailableLoanItems, unavailableItemCount: unavailableItems.size });
+  await writeStore(store); res.json({ added, updated, refreshRequested, refreshPending, syncedAt: store.lastSyncAt, assetsUpdatedAt: store.assetsUpdatedAt, unavailableLoanItems, unavailableItemCount: unavailableItems.size });
 }));
 app.delete('/api/open-finance/items/:id', wrap(async (req, res) => {
   const store = await readStore(); const id = req.params.id;
