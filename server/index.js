@@ -305,8 +305,8 @@ async function sendDueReminders() {
         const reminderType = days === 0 ? 'due-today' : 'upcoming';
         const logKey = `${sub.id}:${bill.key}:${reminderType}`; if (data.notificationLog[logKey]) continue;
         const dateText = days === 0 ? 'vence hoje' : days === 1 ? 'vence amanhã' : `vence em ${days} dias`;
-        const payload = JSON.stringify({ title: `Lembrete de conta · ${bill.description}`, body: `${bill.category} · ${new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(bill.amount)} · ${dateText}`, tag: `finora-${bill.key}-${reminderType}`, url: `${sub.appUrl || 'http://127.0.0.1:5173'}/?page=bills` });
-        try { await webpush.sendNotification(sub, payload); data.notificationLog[logKey] = new Date().toISOString(); }
+        const notification = { id: logKey, title: `Lembrete de conta · ${bill.description}`, body: `${bill.category} · ${new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(bill.amount)} · ${dateText}`, tag: `finora-${bill.key}-${reminderType}`, url: `${sub.appUrl || 'http://127.0.0.1:5173'}/?page=bills`, sentAt: new Date().toISOString(), read: false, billKey: bill.key };
+        try { await webpush.sendNotification(sub, JSON.stringify(notification)); data.notificationLog[logKey] = notification; }
         catch (error) { if ([404, 410].includes(error.statusCode)) data.subscriptions = data.subscriptions.filter(entry => entry.id !== sub.id); else console.error('Falha ao enviar lembrete:', error.message); }
       }
       await writeStore(data);
@@ -604,6 +604,31 @@ app.get('/api/month-data', wrap(async (req, res) => {
   const data = await readStoreCached();
   res.json({ bills: billInstances(data, month), billRules: data.billRules, budgets: data.budgets[month] || {} });
 }));
+app.get('/api/notifications', wrap(async (_req, res) => {
+  const data = await readStore();
+  const notifications = Object.entries(data.notificationLog).map(([id, entry]) => {
+    if (entry && typeof entry === 'object' && entry.title) return { id, title: entry.title, body: entry.body || '', url: entry.url || '/?page=bills', sentAt: entry.sentAt || '', read: entry.read === true };
+    const parts = id.split(':'), month = parts.at(-2), reminderType = parts.at(-1), billKey = parts.slice(1, -1).join(':');
+    if (!/^\d{4}-\d{2}$/.test(month || '')) return null;
+    const bill = billInstances(data, month).find(item => item.key === billKey);
+    if (!bill) return null;
+    const sentAt = typeof entry === 'string' ? entry : entry?.sentAt || '';
+    const dateText = reminderType === 'due-today' ? 'vence hoje' : 'lembrete de vencimento';
+    return { id, title: `Lembrete de conta · ${bill.description}`, body: `${bill.category} · ${new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(bill.amount)} · ${dateText}`, url: '/?page=bills', sentAt, read: entry?.read === true };
+  }).filter(Boolean).sort((a, b) => Date.parse(b.sentAt || '') - Date.parse(a.sentAt || '')).slice(0, 50);
+  res.json({ notifications, unreadCount: notifications.filter(item => !item.read).length });
+}));
+app.post('/api/notifications/read', wrap(async (req, res) => {
+  const ids = Array.isArray(req.body?.ids) ? req.body.ids.filter(id => typeof id === 'string').slice(0, 100) : [];
+  const data = await readStore();
+  for (const id of ids) {
+    const entry = data.notificationLog[id];
+    if (entry && typeof entry === 'object') entry.read = true;
+    else if (typeof entry === 'string') data.notificationLog[id] = { sentAt: entry, read: true };
+  }
+  if (ids.length) await writeStore(data);
+  res.json({ ok: true });
+}));
 app.get('/api/push/public-key', (_req, res) => {
   if (!pushConfigured) return res.status(503).json({ error: 'Configure as chaves VAPID no servidor para ativar lembretes com o app fechado.' });
   const publicKey = Buffer.from(process.env.VAPID_PUBLIC_KEY.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
@@ -766,9 +791,19 @@ app.post('/api/open-finance/connect-token', wrap(async (_req, res) => {
 }));
 app.post('/api/open-finance/items', wrap(async (req, res) => {
   const id = String(req.body?.itemId || ''); if (!/^[\w-]{8,100}$/.test(id)) return res.status(400).json({ error: 'Identificador de conexão inválido.' });
+  const suppliedConnector = String(req.body?.connector || '').trim().slice(0, 100);
   const store = await readStore();
-  if (!store.items.some(item => item.id === id)) { store.items.push({ id, createdAt: new Date().toISOString() }); await writeStore(store); }
-  res.status(201).json({ ok: true });
+  let item = store.items.find(entry => entry.id === id);
+  if (!item) { item = { id, createdAt: new Date().toISOString() }; store.items.push(item); }
+  if (suppliedConnector) item.connector = suppliedConnector;
+  try {
+    const details = await pluggy(`/items/${encodeURIComponent(id)}`);
+    item.connector = details.connector?.name || details.connectorName || item.connector || 'Instituição conectada';
+    item.status = details.status || item.status || 'UPDATED';
+    item.updatedAt = details.updatedAt || item.updatedAt || new Date().toISOString();
+  } catch {}
+  await writeStore(store);
+  res.status(201).json({ ok: true, connector: item.connector || 'Instituição conectada' });
 }));
 app.get('/api/open-finance/items', wrap(async (_req, res) => {
   const store = await readStore();
