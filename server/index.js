@@ -137,7 +137,7 @@ async function pluggy(pathname, options = {}) {
   }
   const response = await fetch(`https://api.pluggy.ai${pathname}`, { ...options, headers: { 'X-API-KEY': apiKeyCache.value, 'Content-Type': 'application/json', ...(options.headers || {}) } });
   const body = response.status === 204 ? null : await response.json().catch(() => ({}));
-  if (!response.ok) { const error = new Error(localizePluggyError(body.message || 'A Pluggy não conseguiu concluir a solicitação.', body.codeDescription)); error.status = response.status; error.codeDescription = body.codeDescription; throw error; }
+  if (!response.ok) { const error = new Error(localizePluggyError(body.message || 'A Pluggy não conseguiu concluir a solicitação.', body.codeDescription)); error.status = response.status; error.codeDescription = body.codeDescription; error.providerMessage = body.message || ''; throw error; }
   return body;
 }
 const wrap = fn => (req, res) => Promise.resolve(fn(req, res)).catch(error => res.status(error.status || 500).json({ error: error.message || 'Erro interno.' }));
@@ -327,7 +327,7 @@ app.post('/api/open-finance/webhook', wrap(async (req, res) => {
   const event = req.body || {};
   if (event.clientId !== process.env.PLUGGY_CLIENT_ID) return res.status(202).json({ ok: true, ignored: true });
   const transactionEvent = ['transactions/created', 'transactions/updated'].includes(event.event);
-  const itemEvent = ['item/updated', 'item/error', 'item/waiting_user_input', 'item/waiting_user_action'].includes(event.event);
+  const itemEvent = ['item/created', 'item/updated', 'item/error', 'item/waiting_user_input', 'item/waiting_user_action'].includes(event.event);
   if (!transactionEvent && !itemEvent) return res.status(202).json({ ok: true, ignored: true });
   const itemId = String(event.itemId || ''), accountId = String(event.accountId || '');
   if (!itemId || (transactionEvent && !accountId)) return res.status(400).json({ error: 'Evento sem identificadores de conexão e conta.' });
@@ -335,12 +335,45 @@ app.post('/api/open-finance/webhook', wrap(async (req, res) => {
   if (error) throw error;
   const owner = (owners || []).find(row => (row.data?.items || []).some(item => item.id === itemId));
   if (!owner) return res.status(202).json({ ok: true, ignored: true });
+  const fetchAll = async pathname => {
+    const url = new URL(pathname, 'https://api.pluggy.ai'), rows = [];
+    url.searchParams.set('pageSize', '100');
+    for (let page = 1; page <= 100; page++) {
+      url.searchParams.set('page', String(page));
+      const result = await pluggy(`${url.pathname}${url.search}`), batch = Array.isArray(result) ? result : result.results || [];
+      rows.push(...batch);
+      if (page >= Number(result.totalPages || 1) || !batch.length) break;
+    }
+    return rows;
+  };
   await requestContext.run({ userId: owner.user_id, supabase: supabaseAdmin, email: null }, async () => {
     const store = normalizeStore(owner.data), item = store.items.find(entry => entry.id === itemId);
     if (itemEvent) {
       item.status = event.event === 'item/error' ? 'LOGIN_ERROR' : event.event === 'item/waiting_user_input' || event.event === 'item/waiting_user_action' ? 'USER_AUTHORIZATION_PENDING' : 'UPDATED';
       item.lastWebhookAt = new Date().toISOString();
       if (event.error?.message) item.errorMessage = String(event.error.message).slice(0, 240);
+      if (!['item/created', 'item/updated'].includes(event.event)) { await writeStore(store); return; }
+      // A completed item event is the reliable signal that the institution finished
+      // collecting data. Import here so new transactions do not wait for the next
+      // browser refresh or for the user's next manual sync.
+      const accounts = await fetchAll(`/accounts?itemId=${encodeURIComponent(itemId)}`);
+      for (const account of accounts) {
+        let cursor = '';
+        for (let page = 0; page < 20; page++) {
+          const query = new URLSearchParams({ accountId: account.id });
+          if (cursor) query.set('after', cursor);
+          const result = await pluggy(`/v2/transactions?${query}`);
+          for (const row of result.results || []) upsertPluggyTransaction(store, item, row, null);
+          if (!result.next) break;
+          const next = new URL(result.next, 'https://api.pluggy.ai');
+          cursor = new URLSearchParams(next.search).get('after') || '';
+          if (!cursor) break;
+        }
+      }
+      reconcileImportedTransfers(store);
+      reconcileImportedExpenses(store);
+      store.lastSyncAt = new Date().toISOString();
+      await registerExternalIds(store.transactions);
       await writeStore(store);
       return;
     }
@@ -813,12 +846,17 @@ app.get('/api/open-finance/items', wrap(async (_req, res) => {
   })); res.json(items);
 }));
 app.post('/api/open-finance/sync', wrap(async (_req, res) => {
-  const store = await readStore(); let added = 0, updated = 0, refreshRequested = false, refreshPending = false; const syncedAccounts = [], syncedInvestments = [], syncedLoans = [], unavailableLoanItems = [], unavailableItems = new Set();
+  const store = await readStore(); let added = 0, updated = 0, refreshRequested = false, refreshPending = false; const syncedAccounts = [], syncedInvestments = [], syncedLoans = [], unavailableLoanItems = [], unavailableItems = new Set(), pendingItems = new Set();
   const transactionIndex = new Map();
   store.transactions.forEach((transaction, index) => {
     if (transaction.source === 'open-finance') transactionIndex.set(transaction.external_id || transaction.id?.replace(/^of-/, ''), index);
   });
-  const isMissingItem = error => /item\s+not\s+found/i.test(error?.message || '');
+  const isMissingItem = error => error?.codeDescription === 'ITEM_NOT_FOUND' || /item\s+not\s+found/i.test(error?.providerMessage || '');
+  const isNewItem = item => {
+    const createdAt = Date.parse(item.createdAt || '');
+    return Number.isFinite(createdAt) && Date.now() - createdAt < 5 * 60 * 1000;
+  };
+  const isExecutionInProgress = item => item?.status === 'UPDATING' || ['CREATED', 'LOGIN_IN_PROGRESS', 'LOGIN_MFA_IN_PROGRESS', 'ACCOUNTS_IN_PROGRESS', 'CREDITCARDS_IN_PROGRESS', 'TRANSACTIONS_IN_PROGRESS', 'INVESTMENT_TRANSACTIONS_IN_PROGRESS', 'PAYMENT_DATA_IN_PROGRESS', 'IDENTITY_IN_PROGRESS', 'MERGING'].includes(item?.executionStatus);
   const institutionRefreshItems = new Set();
   if (_req.body?.requestInstitutionSync !== false) {
     const now = Date.now(), minimumInterval = 60 * 60 * 1000;
@@ -827,7 +865,8 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
       if (Number.isFinite(lastRequestedAt) && now - lastRequestedAt < minimumInterval) continue;
       try { await pluggy(`/items/${encodeURIComponent(item.id)}`, { method: 'PATCH', body: JSON.stringify({}) }); }
       catch (error) {
-        if (isMissingItem(error)) { unavailableItems.add(item.id); continue; }
+        if (isMissingItem(error)) { if (isNewItem(item)) { pendingItems.add(item.id); refreshPending = true; continue; } unavailableItems.add(item.id); continue; }
+        if (error.codeDescription === 'MEU_PLUGGY_ITEM_UPDATE_NOT_ALLOWED') { institutionRefreshItems.add(item.id); refreshPending = true; continue; }
         if (['ITEM_ALREADY_UPDATING', 'ITEM_IS_ALREADY_UPDATING', 'CLIENT_IS_UPDATING_BEFORE_ALLOWED_FREQUENCY'].includes(error.codeDescription)) {
           institutionRefreshItems.add(item.id);
           item.lastSyncRequestedAt = new Date(now).toISOString();
@@ -851,24 +890,41 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
   const transactionFrom = new Date(Math.min(defaultTransactionFrom.getTime(), Number.isFinite(previousSyncFrom) ? previousSyncFrom : defaultTransactionFrom.getTime())).toISOString().slice(0, 10);
   const previouslySyncedAccountIds = new Set(store.financialAccounts.map(account => account.id));
   for (const item of store.items) {
-    if (unavailableItems.has(item.id)) continue;
+    if (unavailableItems.has(item.id) || pendingItems.has(item.id)) continue;
     const itemPath = `/items/${encodeURIComponent(item.id)}`;
-    const [detailsResult, accountsResult, investmentsResult, loansResult] = await Promise.allSettled([
-      pluggy(itemPath),
-      fetchAll(`/accounts?itemId=${encodeURIComponent(item.id)}`),
+    let details;
+    try { details = await pluggy(itemPath); }
+    catch (error) {
+      if (!isMissingItem(error)) throw error;
+      if (isNewItem(item)) { pendingItems.add(item.id); refreshPending = true; continue; }
+      unavailableItems.add(item.id); continue;
+    }
+    item.connector = details.connector?.name || details.connectorName || item.connector || 'Instituição conectada';
+    item.status = details.status || item.status || 'UPDATED';
+    item.executionStatus = details.executionStatus || item.executionStatus || '';
+    item.updatedAt = details.updatedAt || new Date().toISOString();
+    if (isExecutionInProgress(details)) { pendingItems.add(item.id); refreshPending = true; continue; }
+    let accounts, investments, loans;
+    try { accounts = await fetchAll(`/accounts?itemId=${encodeURIComponent(item.id)}`); }
+    catch (error) {
+      if (!isMissingItem(error)) throw error;
+      if (isNewItem(item)) { pendingItems.add(item.id); refreshPending = true; continue; }
+      unavailableItems.add(item.id); continue;
+    }
+    const [investmentsResult, loansResult] = await Promise.allSettled([
       fetchAll(`/investments?itemId=${encodeURIComponent(item.id)}`),
       fetchAll(`/loans?itemId=${encodeURIComponent(item.id)}`)
     ]);
-    if (detailsResult.status === 'rejected' && isMissingItem(detailsResult.reason)) { unavailableItems.add(item.id); continue; }
-    if (detailsResult.status === 'fulfilled') { const details = detailsResult.value; item.connector = details.connector?.name || details.connectorName || item.connector || 'Instituição conectada'; item.status = details.status || item.status || 'UPDATED'; item.updatedAt = details.updatedAt || new Date().toISOString(); }
-    if (accountsResult.status === 'rejected') { if (isMissingItem(accountsResult.reason)) { unavailableItems.add(item.id); continue; } throw accountsResult.reason; }
-    const accounts = accountsResult.value;
-    if (investmentsResult.status === 'fulfilled') syncedInvestments.push(...investmentsResult.value.map(asset => ({ id: asset.id, itemId: item.id, name: asset.name || asset.subtype || 'Investimento', type: asset.type || 'OTHER', subtype: asset.subtype || '', balance: Number(asset.balance ?? asset.amountWithdrawal ?? asset.amount) || 0, currencyCode: asset.currencyCode || 'BRL', date: asset.date || null, status: asset.status || null })));
-    else if (isMissingItem(investmentsResult.reason)) { unavailableItems.add(item.id); continue; }
+    if (investmentsResult.status === 'fulfilled') investments = investmentsResult.value;
+    else if (isMissingItem(investmentsResult.reason)) { if (isNewItem(item)) { pendingItems.add(item.id); refreshPending = true; continue; } unavailableItems.add(item.id); continue; }
     else if (![400, 403, 404].includes(investmentsResult.reason.status)) throw investmentsResult.reason;
-    if (loansResult.status === 'fulfilled') syncedLoans.push(...loansResult.value.map(loan => ({ id: loan.id, itemId: item.id, name: loan.productName || loan.kind || 'Crédito contratado', kind: loan.kind || 'LOAN', balance: loan.payments?.contractOutstandingBalance == null ? null : Number(loan.payments.contractOutstandingBalance), contractAmount: Number(loan.contractAmount) || 0, currencyCode: loan.currencyCode || 'BRL', remainingInstallments: Number(loan.installments?.contractRemainingNumber) || 0, updatedAt: loan.date || null })));
-    else if (isMissingItem(loansResult.reason)) { unavailableItems.add(item.id); continue; }
-    else if ([400, 403, 404].includes(loansResult.reason.status)) unavailableLoanItems.push(item.id); else throw loansResult.reason;
+    else investments = [];
+    if (loansResult.status === 'fulfilled') loans = loansResult.value;
+    else if (isMissingItem(loansResult.reason)) { if (isNewItem(item)) { pendingItems.add(item.id); refreshPending = true; continue; } unavailableItems.add(item.id); continue; }
+    else if ([400, 403, 404].includes(loansResult.reason.status)) { loans = []; unavailableLoanItems.push(item.id); }
+    else throw loansResult.reason;
+    syncedInvestments.push(...investments.map(asset => ({ id: asset.id, itemId: item.id, name: asset.name || asset.subtype || 'Investimento', type: asset.type || 'OTHER', subtype: asset.subtype || '', balance: Number(asset.balance ?? asset.amountWithdrawal ?? asset.amount) || 0, currencyCode: asset.currencyCode || 'BRL', date: asset.date || null, status: asset.status || null })));
+    syncedLoans.push(...loans.map(loan => ({ id: loan.id, itemId: item.id, name: loan.productName || loan.kind || 'Crédito contratado', kind: loan.kind || 'LOAN', balance: loan.payments?.contractOutstandingBalance == null ? null : Number(loan.payments.contractOutstandingBalance), contractAmount: Number(loan.contractAmount) || 0, currencyCode: loan.currencyCode || 'BRL', remainingInstallments: Number(loan.installments?.contractRemainingNumber) || 0, updatedAt: loan.date || null })));
     const requestRealtimeBalances = _req.body?.requestRealtimeBalances === true && !institutionRefreshItems.has(item.id);
     const realtimeBalances = requestRealtimeBalances ? await Promise.all(accounts.map(async account => {
       try { return await pluggy(`/accounts/${encodeURIComponent(account.id)}/balance`); } catch { return null; }
@@ -894,7 +950,7 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
         }
         return rows;
       }));
-    } catch (error) { if (isMissingItem(error)) { unavailableItems.add(item.id); continue; } throw error; }
+    } catch (error) { if (isMissingItem(error)) { if (isNewItem(item)) { pendingItems.add(item.id); refreshPending = true; continue; } unavailableItems.add(item.id); continue; } throw error; }
     for (const rows of transactionPages) for (const row of rows) {
       const result = upsertPluggyTransaction(store, item, row, requestContext.getStore()?.email, transactionIndex);
       if (result === 'added') added++;
@@ -917,7 +973,7 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
   store.lastSyncAt = new Date().toISOString();
   store.financialAccounts = syncedAccounts; store.investments = syncedInvestments; store.loans = syncedLoans; store.assetsUpdatedAt = new Date().toISOString();
   await registerExternalIds(store.transactions);
-  await writeStore(store); res.json({ added, updated, refreshRequested, refreshPending, syncedAt: store.lastSyncAt, assetsUpdatedAt: store.assetsUpdatedAt, unavailableLoanItems, unavailableItemCount: unavailableItems.size });
+  await writeStore(store); res.json({ added, updated, refreshRequested, refreshPending, pendingItemCount: pendingItems.size, syncedAt: store.lastSyncAt, assetsUpdatedAt: store.assetsUpdatedAt, unavailableLoanItems, unavailableItemCount: unavailableItems.size });
 }));
 app.delete('/api/open-finance/items/:id', wrap(async (req, res) => {
   const store = await readStore(); const id = req.params.id;
