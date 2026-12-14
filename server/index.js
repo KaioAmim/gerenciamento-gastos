@@ -885,9 +885,11 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
     for (let page = 1; page <= 100; page++) { url.searchParams.set('page', String(page)); const response = await pluggy(`${url.pathname}${url.search}`), rows = Array.isArray(response) ? response : response.results || []; results.push(...rows); if (page >= Number(response.totalPages || 1) || !rows.length) break; }
     return results;
   };
-  const defaultTransactionFrom = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
-  const previousSyncFrom = Date.parse(store.lastSyncAt || '') - 7 * 24 * 60 * 60 * 1000;
-  const transactionFrom = new Date(Math.min(defaultTransactionFrom.getTime(), Number.isFinite(previousSyncFrom) ? previousSyncFrom : defaultTransactionFrom.getTime())).toISOString().slice(0, 10);
+  // A Pluggy can deliver a transaction well after its financial date. Incremental
+  // sync must use createdAtFrom so late-posted transactions are not missed.
+  const createdAtFrom = Number.isFinite(Date.parse(store.lastSyncAt || ''))
+    ? new Date(Date.parse(store.lastSyncAt) - 7 * 24 * 60 * 60 * 1000).toISOString()
+    : null;
   const previouslySyncedAccountIds = new Set(store.financialAccounts.map(account => account.id));
   for (const item of store.items) {
     if (unavailableItems.has(item.id) || pendingItems.has(item.id)) continue;
@@ -941,7 +943,7 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
         const rows = []; let cursor = '';
         for (let page = 0; page < 20; page++) {
           const query = new URLSearchParams({ accountId: account.id });
-          if (previouslySyncedAccountIds.has(account.id)) query.set('dateFrom', transactionFrom);
+          if (previouslySyncedAccountIds.has(account.id) && createdAtFrom) query.set('createdAtFrom', createdAtFrom);
           if (cursor) query.set('after', cursor);
           const response = await pluggy(`/v2/transactions?${query}`);
           rows.push(...(response.results || []));
