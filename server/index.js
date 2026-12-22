@@ -143,12 +143,14 @@ async function pluggy(pathname, options = {}) {
 const wrap = fn => (req, res) => Promise.resolve(fn(req, res)).catch(error => res.status(error.status || 500).json({ error: error.message || 'Erro interno.' }));
 const normalizeMerchant = value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, ' ').trim().replace(/\s+/g, ' ');
 function accountInstitution(account, fallback) {
-  const explicit = account.connector?.name || account.institution?.name || account.bankName || account.institutionName;
-  if (explicit) return explicit;
+  const candidates = [account.connector?.name, account.institution?.name, account.bankName, account.institutionName, account.connectorName, account.bank?.name];
+  const explicit = candidates.find(value => value && !/^(meu\s*pluggy|pluggy|instituição conectada)$/i.test(String(value).trim()));
+  if (explicit) return String(explicit).trim();
   const name = normalizeMerchant([account.name, account.marketingName, account.owner].filter(Boolean).join(' '));
   const banks = [['mercado pago','Mercado Pago'],['mercadopago','Mercado Pago'],['nubank','Nubank'],['nu pagamentos','Nubank'],['picpay','PicPay'],['itau','Itaú'],['iti','Itaú'],['banco do brasil','Banco do Brasil'],['bradesco','Bradesco'],['santander','Santander'],['banco inter','Inter'],['inter','Inter'],['caixa economica','Caixa'],['caixa','Caixa'],['c6 bank','C6 Bank'],['pagbank','PagBank'],['sicredi','Sicredi'],['sicoob','Sicoob']];
   const match = banks.find(([key]) => name.includes(key));
-  return match?.[1] || fallback || 'Instituição conectada';
+  const usableFallback = fallback && !/^(meu\s*pluggy|pluggy|instituição conectada)$/i.test(String(fallback).trim()) ? fallback : '';
+  return match?.[1] || usableFallback || 'Instituição não identificada';
 }
 function categoryFor(data, description, fallback = 'Outros') {
   const merchant = normalizeMerchant(description);
@@ -535,7 +537,7 @@ app.get('/api/bootstrap', wrap(async (_req, res) => {
     if (similarity) duplicates.push({ manualId: local.id, importedId: bank.id, description: local.description, importedDescription: bank.description, amount: local.amount, date: local.date, importedDate: bank.date, confidence: days === 0 && similarity === 1 ? 'high' : 'possible' });
   }
   const billReviewCount = data.transactions.filter(transaction => Array.isArray(transaction.billReviewCandidates) && transaction.billReviewCandidates.length > 1).length;
-  res.json({ transactions: data.transactions, accounts: data.items.map(item => ({ id: item.id, connector: item.connector || 'Instituição conectada', status: item.status || 'UPDATED', updatedAt: item.updatedAt || item.createdAt })), goals: data.goals, assets: { accounts: data.financialAccounts, investments: data.investments, loans: data.loans, updatedAt: data.assetsUpdatedAt }, duplicates, categoryRules: data.categoryRules, lastSyncAt: data.lastSyncAt || null, billReviewCount });
+  res.json({ transactions: data.transactions, accounts: data.items.map(item => ({ id: item.id, connector: item.connector || 'Instituição conectada', connectorLogo: item.connectorLogo || '', connectorId: item.connectorId || null, status: item.status || 'UPDATED', updatedAt: item.updatedAt || item.createdAt })), goals: data.goals, assets: { accounts: data.financialAccounts, investments: data.investments, loans: data.loans, updatedAt: data.assetsUpdatedAt }, duplicates, categoryRules: data.categoryRules, lastSyncAt: data.lastSyncAt || null, billReviewCount });
 }));
 app.get('/api/transactions', wrap(async (_req, res) => {
   const data = await readStore();
@@ -832,6 +834,8 @@ app.post('/api/open-finance/items', wrap(async (req, res) => {
   try {
     const details = await pluggy(`/items/${encodeURIComponent(id)}`);
     item.connector = details.connector?.name || details.connectorName || item.connector || 'Instituição conectada';
+    item.connectorLogo = details.connector?.imageUrl || item.connectorLogo || '';
+    item.connectorId = details.connector?.id || item.connectorId || null;
     item.status = details.status || item.status || 'UPDATED';
     item.updatedAt = details.updatedAt || item.updatedAt || new Date().toISOString();
   } catch {}
@@ -855,6 +859,10 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
   const isNewItem = item => {
     const createdAt = Date.parse(item.createdAt || '');
     return Number.isFinite(createdAt) && Date.now() - createdAt < 5 * 60 * 1000;
+  };
+  const isTemporarilyUnavailableForNewItem = (error, item) => {
+    const createdAt = Date.parse(item.createdAt || '');
+    return Number.isFinite(createdAt) && Date.now() - createdAt < 30 * 60 * 1000 && [400, 404, 409, 425, 503].includes(error?.status);
   };
   const isExecutionInProgress = item => item?.status === 'UPDATING' || ['CREATED', 'LOGIN_IN_PROGRESS', 'LOGIN_MFA_IN_PROGRESS', 'ACCOUNTS_IN_PROGRESS', 'CREDITCARDS_IN_PROGRESS', 'TRANSACTIONS_IN_PROGRESS', 'INVESTMENT_TRANSACTIONS_IN_PROGRESS', 'PAYMENT_DATA_IN_PROGRESS', 'IDENTITY_IN_PROGRESS', 'MERGING'].includes(item?.executionStatus);
   const institutionRefreshItems = new Set();
@@ -902,6 +910,8 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
       unavailableItems.add(item.id); continue;
     }
     item.connector = details.connector?.name || details.connectorName || item.connector || 'Instituição conectada';
+    item.connectorLogo = details.connector?.imageUrl || item.connectorLogo || '';
+    item.connectorId = details.connector?.id || item.connectorId || null;
     item.status = details.status || item.status || 'UPDATED';
     item.executionStatus = details.executionStatus || item.executionStatus || '';
     item.updatedAt = details.updatedAt || new Date().toISOString();
@@ -952,7 +962,15 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
         }
         return rows;
       }));
-    } catch (error) { if (isMissingItem(error)) { if (isNewItem(item)) { pendingItems.add(item.id); refreshPending = true; continue; } unavailableItems.add(item.id); continue; } throw error; }
+    } catch (error) {
+      if (isMissingItem(error)) {
+        if (isNewItem(item)) { pendingItems.add(item.id); refreshPending = true; }
+        else unavailableItems.add(item.id);
+        continue;
+      }
+      if (isTemporarilyUnavailableForNewItem(error, item)) { pendingItems.add(item.id); refreshPending = true; continue; }
+      throw error;
+    }
     for (const rows of transactionPages) for (const row of rows) {
       const result = upsertPluggyTransaction(store, item, row, requestContext.getStore()?.email, transactionIndex);
       if (result === 'added') added++;
