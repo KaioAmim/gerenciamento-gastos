@@ -919,9 +919,13 @@ app.post('/api/open-finance/sync', wrap(async (_req, res) => {
     let accounts, investments, loans;
     try { accounts = await fetchAll(`/accounts?itemId=${encodeURIComponent(item.id)}`); }
     catch (error) {
-      if (!isMissingItem(error)) throw error;
-      if (isNewItem(item)) { pendingItems.add(item.id); refreshPending = true; continue; }
-      unavailableItems.add(item.id); continue;
+      if (isMissingItem(error)) {
+        if (isNewItem(item)) { pendingItems.add(item.id); refreshPending = true; }
+        else unavailableItems.add(item.id);
+        continue;
+      }
+      if (isTemporarilyUnavailableForNewItem(error, item)) { pendingItems.add(item.id); refreshPending = true; continue; }
+      throw error;
     }
     const [investmentsResult, loansResult] = await Promise.allSettled([
       fetchAll(`/investments?itemId=${encodeURIComponent(item.id)}`),
